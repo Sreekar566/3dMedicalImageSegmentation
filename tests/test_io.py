@@ -1614,3 +1614,51 @@ def test_mask_writer_without_direction_matrix(tmp_path: Path) -> None:
     res2 = writer.write_mask(mask_arr, reference=meta_no_dir, filename="writer_empty_dir.nii.gz")
     assert res2.is_file()
 
+
+def test_volumetric_metadata_resolve_slice_plane_variants() -> None:
+    """Verify resolve_slice_plane resolves all anatomical orientation codes, direction cosines, and fallback."""
+    assert VolumetricMetadata(spatial_orientation="RAS").resolve_slice_plane() == ("axial", 2)
+    assert VolumetricMetadata(spatial_orientation="lpi").resolve_slice_plane() == ("axial", 2)
+    assert VolumetricMetadata(spatial_orientation="RSA").resolve_slice_plane() == ("coronal", 1)
+    assert VolumetricMetadata(spatial_orientation="RSP").resolve_slice_plane() == ("coronal", 1)
+    assert VolumetricMetadata(spatial_orientation="ASR").resolve_slice_plane() == ("sagittal", 0)
+    assert VolumetricMetadata(spatial_orientation="ASL").resolve_slice_plane() == ("sagittal", 0)
+
+    # Direction matrix dominant-axis resolution (including tie-breaking picking lowest axis index)
+    assert VolumetricMetadata(
+        spatial_orientation="",
+        direction=(0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0),
+    ).resolve_slice_plane() == ("sagittal", 0)
+    assert VolumetricMetadata(
+        spatial_orientation="",
+        direction=(1.0, 0.0, 0.0, 0.0, 0.0, -0.9, 0.0, 0.5, 0.0),
+    ).resolve_slice_plane() == ("coronal", 1)
+    assert VolumetricMetadata(
+        spatial_orientation="",
+        direction=(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0),
+    ).resolve_slice_plane() == ("axial", 2)
+
+    # Fallback when neither orientation code nor 9-element direction matrix is available
+    assert VolumetricMetadata(spatial_orientation="", direction=()).resolve_slice_plane() == ("axial", 2)
+
+
+def test_safe_parse_float_bytes_and_extract_extra_tags(tmp_path: Path) -> None:
+    """Verify safe_parse_float handles byte payloads and extract_pydicom_metadata preserves MultiValue PixelSpacing."""
+    assert safe_parse_float(b"  42.5  ") == 42.5
+    assert safe_parse_float(b"10.0\\20.0") == 10.0
+    assert safe_parse_float(b"none", -1.0) == -1.0
+    assert safe_parse_float(b"", -1.0) == -1.0
+    assert safe_parse_float(b"\xff\xfe", -1.0) == -1.0
+
+    slice_path = _create_synthetic_dicom_slice(
+        tmp_path / "slice_pixel_spacing.dcm",
+        patient_id="P_SP",
+        study_uid="1.2.3.9",
+        series_uid="1.2.3.10",
+        spacing=(0.75, 0.75, 1.0),
+    )
+    meta = extract_pydicom_metadata(slice_path)
+    assert "PixelSpacing" in meta.extra_tags
+    assert "0.75" in meta.extra_tags["PixelSpacing"]
+
+

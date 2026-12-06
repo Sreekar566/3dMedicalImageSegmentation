@@ -20,6 +20,31 @@ from medical_segmentation.io.mask_writer import save_mask_as_nifti
 
 logger = logging.getLogger(__name__)
 
+_NULL_STRING_TOKENS: frozenset[str] = frozenset({"none", "null"})
+
+_ORIENTATION_CHAR_TO_PLANE_AXIS: Dict[str, Tuple[str, int]] = {
+    "S": ("axial", 2),
+    "I": ("axial", 2),
+    "A": ("coronal", 1),
+    "P": ("coronal", 1),
+    "R": ("sagittal", 0),
+    "L": ("sagittal", 0),
+}
+_AXIS_INDEX_TO_PLANE: Tuple[str, ...] = ("sagittal", "coronal", "axial")
+
+_EXTRA_DICOM_TAGS: Tuple[str, ...] = (
+    "SliceThickness",
+    "SpacingBetweenSlices",
+    "PixelSpacing",
+    "PatientSex",
+    "PatientAge",
+    "StudyDate",
+    "SeriesDate",
+    "StudyDescription",
+    "SeriesDescription",
+    "Manufacturer",
+)
+
 
 __all__ = [
     "DicomVolumeLoader",
@@ -35,35 +60,24 @@ __all__ = [
 ]
 
 
-def safe_parse_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+def _unwrap_dicom_scalar(value: Any) -> Any:
     """
-    Safely parse a DICOM header value into a float.
-    Handles None, empty strings, lists, tuples, pydicom MultiValue,
-    backslash-delimited strings, booleans, non-finite values (NaN/Inf),
-    and conversion exceptions.
+    Unwrap the leading element from non-string sequences (e.g., pydicom MultiValue)
+    and normalize None or boolean values to None.
     """
     if value is None or isinstance(value, bool):
-        return default
+        return None
     if isinstance(value, (list, tuple, Sequence)) and not isinstance(value, (str, bytes)):
         if len(value) == 0:
-            return default
+            return None
         value = value[0]
         if value is None or isinstance(value, bool):
-            return default
-    if isinstance(value, (int, float)):
-        val = float(value)
-        return val if math.isfinite(val) else default
-    if isinstance(value, (str, bytes)):
-        clean = (value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else value).strip()
-        if not clean or clean.lower() in ("none", "null"):
-            return default
-        if "\\" in clean:
-            clean = clean.split("\\")[0].strip()
-        try:
-            val = float(clean)
-            return val if math.isfinite(val) else default
-        except (ValueError, TypeError):
-            return default
+            return None
+    return value
+
+
+def _coerce_finite_float(value: Any, default: Optional[float]) -> Optional[float]:
+    """Convert value to a finite float, returning default if conversion fails or value is non-finite."""
     try:
         val = float(value)
         return val if math.isfinite(val) else default
@@ -71,23 +85,75 @@ def safe_parse_float(value: Any, default: Optional[float] = None) -> Optional[fl
         return default
 
 
+def _validate_finite_number(
+    value: Any,
+    subject: str,
+    *,
+    plural: bool = False,
+    raw_context: Any = None,
+) -> float:
+    """Validate that value is a non-boolean finite numeric value and return it as float."""
+    if isinstance(value, bool):
+        noun = "boolean values" if plural else "a boolean value"
+        raise TypeError(f"{subject} cannot be {noun}.")
+    try:
+        numeric = float(value)
+    except (ValueError, TypeError) as exc:
+        noun = "valid numbers" if plural else "a valid number"
+        raise ValueError(f"{subject} must be {noun}: {exc}") from exc
+    if not math.isfinite(numeric):
+        noun = "finite numbers" if plural else "a finite number"
+        display = value if raw_context is None else raw_context
+        raise ValueError(f"{subject} must be {noun}, got {display}.")
+    return numeric
+
+
+def _pad_xyz_tuple(
+    values: Any,
+    defaults: Tuple[float, float, float],
+) -> Tuple[float, float, float]:
+    """Normalize an optional 3D coordinate/spacing sequence to a 3-element float tuple."""
+    raw = tuple(values) if values else ()
+    padded = (raw + defaults)[:3]
+    return (float(padded[0]), float(padded[1]), float(padded[2]))
+
+
+def safe_parse_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+    """
+    Safely parse a DICOM header value into a float.
+    Handles None, empty strings, lists, tuples, pydicom MultiValue,
+    backslash-delimited strings, booleans, non-finite values (NaN/Inf),
+    and conversion exceptions.
+    """
+    scalar = _unwrap_dicom_scalar(value)
+    if scalar is None:
+        return default
+    if isinstance(scalar, (int, float)):
+        return _coerce_finite_float(scalar, default)
+    if isinstance(scalar, (str, bytes)):
+        clean = (
+            scalar.decode("utf-8", errors="ignore") if isinstance(scalar, bytes) else scalar
+        ).strip()
+        if not clean or clean.lower() in _NULL_STRING_TOKENS:
+            return default
+        if "\\" in clean:
+            clean = clean.split("\\")[0].strip()
+        return _coerce_finite_float(clean, default)
+    return _coerce_finite_float(scalar, default)
+
+
 def safe_parse_str(value: Any, default: str = "") -> str:
     """
     Safely parse a DICOM header value into a clean string.
     Normalizes None, 'None', empty strings, whitespace, and MultiValue sequences to default or clean string.
     """
-    if value is None or isinstance(value, bool):
+    scalar = _unwrap_dicom_scalar(value)
+    if scalar is None:
         return default
-    if isinstance(value, (list, tuple, Sequence)) and not isinstance(value, (str, bytes)):
-        if len(value) == 0:
-            return default
-        value = value[0]
-        if value is None or isinstance(value, bool):
-            return default
-    s = str(value).strip()
-    if not s or s.lower() in ("none", "null"):
+    clean = str(scalar).strip()
+    if not clean or clean.lower() in _NULL_STRING_TOKENS:
         return default
-    return s
+    return clean
 
 
 @dataclass
@@ -129,6 +195,24 @@ class VolumetricMetadata:
         """Backward-compatible alias for pixel_area_slice_mm2."""
         return self.pixel_area_slice_mm2
 
+    def resolve_slice_plane(self) -> Tuple[str, int]:
+        """
+        Determine the anatomical slice plane ('axial', 'coronal', or 'sagittal')
+        and corresponding physical axis index (2, 1, or 0) from spatial orientation
+        or the 3x3 direction cosine matrix.
+        """
+        orient = self.spatial_orientation.upper() if self.spatial_orientation else ""
+        if len(orient) == 3:
+            resolved = _ORIENTATION_CHAR_TO_PLANE_AXIS.get(orient[2])
+            if resolved is not None:
+                return resolved
+
+        if len(self.direction) == 9:
+            dominant_axis = max((0, 1, 2), key=lambda idx: abs(self.direction[idx * 3 + 2]))
+            return _AXIS_INDEX_TO_PLANE[dominant_axis], dominant_axis
+
+        return "axial", 2
+
     def get_slice_plane_and_position(self, slice_index: float | int) -> Tuple[str, float]:
         """
         Determine the anatomical slice plane ('axial', 'coronal', or 'sagittal')
@@ -140,37 +224,10 @@ class VolumetricMetadata:
         Returns:
             Tuple of (plane_name, slice_position_mm).
         """
-        if isinstance(slice_index, bool):
-            raise TypeError("slice_index cannot be a boolean value.")
-        try:
-            sz = float(slice_index)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"slice_index must be a valid number: {exc}") from exc
-        if not math.isfinite(sz):
-            raise ValueError(f"slice_index must be a finite number, got {slice_index}.")
-
+        sz = _validate_finite_number(slice_index, "slice_index")
         pt = self.continuous_index_to_physical_point((0.0, 0.0, sz))
-
-        orient = self.spatial_orientation.upper() if self.spatial_orientation else ""
-        if len(orient) == 3:
-            last_code = orient[2]
-            if last_code in ("S", "I"):
-                return "axial", pt[2]
-            elif last_code in ("A", "P"):
-                return "coronal", pt[1]
-            elif last_code in ("R", "L"):
-                return "sagittal", pt[0]
-
-        if len(self.direction) == 9:
-            dominant_axis = int(np.argmax(np.abs([self.direction[2], self.direction[5], self.direction[8]])))
-            if dominant_axis == 2:
-                return "axial", pt[2]
-            elif dominant_axis == 1:
-                return "coronal", pt[1]
-            else:
-                return "sagittal", pt[0]
-
-        return "axial", pt[2]
+        plane, axis_idx = self.resolve_slice_plane()
+        return plane, pt[axis_idx]
 
     def continuous_index_to_physical_point(
         self,
@@ -191,20 +248,18 @@ class VolumetricMetadata:
             raise ValueError(
                 f"continuous_index must contain exactly 3 coordinates (cx, cy, cz), got {len(continuous_index)}."
             )
-        if any(isinstance(c, bool) for c in continuous_index):
-            raise TypeError("continuous_index coordinates cannot be boolean values.")
-        try:
-            cx, cy, cz = (float(c) for c in continuous_index)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"continuous_index coordinates must be valid numbers: {exc}") from exc
-        if any(not math.isfinite(c) for c in (cx, cy, cz)):
-            raise ValueError(f"continuous_index coordinates must be finite numbers, got {continuous_index}.")
+        cx, cy, cz = (
+            _validate_finite_number(
+                c,
+                "continuous_index coordinates",
+                plural=True,
+                raw_context=continuous_index,
+            )
+            for c in continuous_index
+        )
 
-        raw_sp = tuple(self.spacing) if getattr(self, "spacing", None) else ()
-        dx, dy, dz = (raw_sp + (1.0, 1.0, 1.0))[:3]
-
-        raw_org = tuple(self.origin) if getattr(self, "origin", None) else ()
-        ox, oy, oz = (raw_org + (0.0, 0.0, 0.0))[:3]
+        dx, dy, dz = _pad_xyz_tuple(getattr(self, "spacing", None), (1.0, 1.0, 1.0))
+        ox, oy, oz = _pad_xyz_tuple(getattr(self, "origin", None), (0.0, 0.0, 0.0))
 
         if len(self.direction) == 9:
             d = self.direction
@@ -261,7 +316,7 @@ def resolve_dicom_series_files(
     if not series_ids:
         # Fallback: check if directory contains individual DICOM files directly
         # Deduplicate matching files for case-insensitive filesystems
-        dcm_files = sorted(set(list(dir_path.glob("*.dcm")) + list(dir_path.glob("*.DCM"))))
+        dcm_files = sorted({*dir_path.glob("*.dcm"), *dir_path.glob("*.DCM")})
         if not dcm_files:
             raise ValueError(f"No valid DICOM series or .dcm files found in: {dir_path}")
         logger.info("Directly reading %d DICOM files...", len(dcm_files))
@@ -484,6 +539,19 @@ class DicomVolumeLoader:
     save_mask_as_nifti = staticmethod(save_mask_as_nifti)
 
 
+def _extract_extra_dicom_tags(ds: Any) -> Dict[str, str]:
+    """Extract non-empty, non-placeholder supplemental DICOM header tags as strings."""
+    extra_tags: Dict[str, str] = {}
+    for tag_name in _EXTRA_DICOM_TAGS:
+        raw_val = getattr(ds, tag_name, None)
+        if raw_val is None:
+            continue
+        val_str = str(raw_val).strip()
+        if val_str and val_str.lower() not in _NULL_STRING_TOKENS:
+            extra_tags[tag_name] = val_str
+    return extra_tags
+
+
 def extract_pydicom_metadata(sample_slice_path: Path | str) -> VolumetricMetadata:
     """
     Parse DICOM header attributes from a slice using pydicom.
@@ -512,26 +580,6 @@ def extract_pydicom_metadata(sample_slice_path: Path | str) -> VolumetricMetadat
         window_center = safe_parse_float(getattr(ds, "WindowCenter", None), None)
         window_width = safe_parse_float(getattr(ds, "WindowWidth", None), None)
 
-        extra_tags: Dict[str, Any] = {}
-        for tag_name in (
-            "SliceThickness",
-            "SpacingBetweenSlices",
-            "PixelSpacing",
-            "PatientSex",
-            "PatientAge",
-            "StudyDate",
-            "SeriesDate",
-            "StudyDescription",
-            "SeriesDescription",
-            "Manufacturer",
-        ):
-            if hasattr(ds, tag_name):
-                raw_val = getattr(ds, tag_name)
-                if raw_val is not None:
-                    val_str = str(raw_val).strip()
-                    if val_str and val_str.lower() not in ("none", "null"):
-                        extra_tags[tag_name] = val_str
-
         return VolumetricMetadata(
             patient_id=patient_id,
             study_instance_uid=study_uid,
@@ -542,7 +590,7 @@ def extract_pydicom_metadata(sample_slice_path: Path | str) -> VolumetricMetadat
             rescale_slope=rescale_slope,
             window_center=window_center,
             window_width=window_width,
-            extra_tags=extra_tags,
+            extra_tags=_extract_extra_dicom_tags(ds),
         )
     except Exception as exc:
         logger.warning("Could not read full DICOM tags from '%s' via pydicom: %s", sample_slice_path, exc)
