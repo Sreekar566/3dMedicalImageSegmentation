@@ -222,6 +222,13 @@ def parse_model_checkpoint_path(v: Any) -> Path | None:
     return _parse_optional_path(v, "model_checkpoint_path")
 
 
+def _reject_bool_input(v: Any, info: ValidationInfo) -> Any:
+    """Reject boolean values on numeric settings where bool-is-int would silently coerce."""
+    if isinstance(v, bool):
+        raise ValueError(f"{info.field_name} cannot be a boolean value.")
+    return v
+
+
 class AzureStorageSettings(BaseSettings):
     """Azure Blob Storage credentials and container configuration."""
 
@@ -271,6 +278,11 @@ class AzureStorageSettings(BaseSettings):
         if isinstance(v, str):
             return v.strip()
         return str(v)
+
+    @field_validator("max_concurrency", "timeout_seconds", mode="before")
+    @classmethod
+    def reject_bool_numbers(cls, v: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_input(v, info)
 
     @field_validator("input_container", "output_container")
     @classmethod
@@ -347,6 +359,18 @@ class DatabaseSettings(BaseSettings):
         description="Tests connection liveness before checkout from SQLAlchemy connection pool.",
     )
 
+    @field_validator("port", "pool_size", "max_overflow", "pool_timeout", "batch_size", "pool_recycle", mode="before")
+    @classmethod
+    def reject_bool_numbers(cls, v: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_input(v, info)
+
+    @field_validator("sslmode", mode="before")
+    @classmethod
+    def normalize_sslmode(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.lower().strip()
+        return v
+
     @field_validator("host", "name", "user")
     @classmethod
     def validate_non_empty_strings(cls, v: Any, info: ValidationInfo) -> str:
@@ -422,13 +446,18 @@ class InferenceSettings(BaseSettings):
         description="Path to pre-trained PyTorch 3D U-Net checkpoint (.pt or .pth).",
     )
     device: str | torch.device = Field(
-        default="cuda" if os.environ.get("CUDA_VISIBLE_DEVICES") else "cpu",
+        default_factory=lambda: "cuda" if os.environ.get("CUDA_VISIBLE_DEVICES") else "cpu",
         description="Execution device: 'cuda', 'mps', or 'cpu'.",
     )
     blend_mode: Literal["gaussian", "constant"] = Field(
         default="gaussian",
         description="Blending mode for sliding window inference patch overlap ('gaussian' or 'constant').",
     )
+
+    @field_validator("sw_batch_size", "overlap", "in_channels", "out_channels", mode="before")
+    @classmethod
+    def reject_bool_numbers(cls, v: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_input(v, info)
 
     @field_validator("modality", mode="before")
     @classmethod
@@ -524,7 +553,9 @@ class PipelineConfig(BaseSettings):
 
     @field_validator("log_level")
     @classmethod
-    def validate_log_level(cls, v: str) -> str:
+    def validate_log_level(cls, v: Any) -> str:
+        if not isinstance(v, str):
+            raise TypeError(f"log_level must be a string, got {type(v).__name__}.")
         valid_levels = {"DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL"}
         v_upper = v.upper().strip()
         if v_upper not in valid_levels:
@@ -535,7 +566,7 @@ class PipelineConfig(BaseSettings):
 
     @field_validator("log_format")
     @classmethod
-    def validate_log_format(cls, v: str) -> str:
+    def validate_log_format(cls, v: Any) -> str:
         if not isinstance(v, str):
             raise TypeError(f"log_format must be a string, got {type(v).__name__}.")
         v_clean = v.lower().strip()
@@ -652,6 +683,8 @@ class PipelineConfig(BaseSettings):
 
         for section_name, model_cls in subsection_models.items():
             existing = payload.get(section_name)
+            if existing is not None and not isinstance(existing, dict):
+                continue
             section_data = dict(existing) if isinstance(existing, dict) else {}
             for field_name in model_cls.model_fields:
                 if field_name in payload and field_name not in section_data:
@@ -678,9 +711,24 @@ class PipelineConfig(BaseSettings):
             Resolved Path of the saved configuration file.
         """
         resolved_path = self._resolve_file_path(path, "Destination file path cannot be empty.")
-        resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
-        target_format = format.lower().strip() if format else resolved_path.suffix.lower().lstrip(".")
+        if format is not None:
+            if not isinstance(format, str):
+                raise TypeError(f"format must be a string or None, got {type(format).__name__}.")
+            target_format = format.lower().strip()
+            if not target_format:
+                raise ValueError("Configuration export format cannot be empty.")
+        else:
+            ext = resolved_path.suffix.lower().lstrip(".")
+            target_format = ext or "json"
+
+        if target_format not in ("json", "yaml", "yml"):
+            raise ValueError(
+                f"Unsupported configuration export format '{target_format}'. "
+                "Supported formats: 'json', 'yaml', 'yml'."
+            )
+
+        resolved_path.parent.mkdir(parents=True, exist_ok=True)
         if target_format in ("yaml", "yml"):
             yaml_mod = globals().get("yaml")
             if yaml_mod is None:

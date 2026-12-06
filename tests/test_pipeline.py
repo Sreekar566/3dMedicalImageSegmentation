@@ -3032,3 +3032,118 @@ def test_validate_modality_and_main_cli_helpers(tmp_path: Path) -> None:
     assert resolved_params["batch_size"] == 128
 
 
+def test_config_strict_numeric_bool_rejection_and_normalization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify strict config validation: bool rejection, sslmode normalization, dynamic device default, and export checks."""
+    # 1. Numeric settings reject boolean values
+    with pytest.raises(ValidationError, match="cannot be a boolean"):
+        AzureStorageSettings(max_concurrency=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="cannot be a boolean"):
+        AzureStorageSettings(timeout_seconds=False)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="cannot be a boolean"):
+        DatabaseSettings(port=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="cannot be a boolean"):
+        DatabaseSettings(batch_size=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="cannot be a boolean"):
+        InferenceSettings(in_channels=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="cannot be a boolean"):
+        InferenceSettings(overlap=False)  # type: ignore[arg-type]
+
+    # 2. DatabaseSettings sslmode normalizes whitespace and case
+    db_cfg = DatabaseSettings(sslmode=" REQUIRE ")  # type: ignore[arg-type]
+    assert db_cfg.sslmode == "require"
+
+    # 3. InferenceSettings device default_factory respects runtime CUDA_VISIBLE_DEVICES
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("INFERENCE_DEVICE", raising=False)
+    assert InferenceSettings().device == "cpu"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert InferenceSettings().device == "cuda"
+
+    # 4. PipelineConfig.validate_log_level rejects non-string inputs
+    with pytest.raises(TypeError, match="log_level must be a string"):
+        PipelineConfig.validate_log_level(123)
+
+    # 5. PipelineConfig.from_dict does not mask invalid non-dict section with flat keys
+    with pytest.raises(ValidationError):
+        PipelineConfig.from_dict({"azure": "not-a-dict", "max_concurrency": 4})
+
+    # 6. PipelineConfig.to_file validates format and extension before creating directories
+    cfg = PipelineConfig()
+    bad_dir = tmp_path / "should_not_exist"
+    with pytest.raises(TypeError, match="format must be a string or None"):
+        cfg.to_file(bad_dir / "cfg.json", format=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Configuration export format cannot be empty"):
+        cfg.to_file(bad_dir / "cfg.json", format="   ")
+    with pytest.raises(ValueError, match="Unsupported configuration export format 'toml'"):
+        cfg.to_file(bad_dir / "cfg.toml")
+    with pytest.raises(ValueError, match="Unsupported configuration export format 'xml'"):
+        cfg.to_file(bad_dir / "cfg.json", format="xml")
+    assert not bad_dir.exists()
+
+
+def test_main_cli_case_normalization_and_param_validation(tmp_path: Path) -> None:
+    """Verify CLI flag normalization and strict batch_size/checkpoint validation in main.py."""
+    from medical_segmentation.main import _resolve_pipeline_run_params
+
+    vol_file = tmp_path / "scan.nii.gz"
+    parsed = parse_args(
+        [
+            "--local-input",
+            str(vol_file),
+            "--modality",
+            " mri ",
+            "--log-level",
+            " debug ",
+            "--log-format",
+            " JSON ",
+        ]
+    )
+    assert parsed.modality == "MRI"
+    assert parsed.log_level == "DEBUG"
+    assert parsed.log_format == "json"
+
+    cfg = PipelineConfig(inference=InferenceSettings(model_checkpoint_path=tmp_path / "default.pt"))
+    with pytest.raises(TypeError, match="batch_size must be an integer"):
+        _resolve_pipeline_run_params(
+            cfg,
+            blob_path=None,
+            series_prefix=None,
+            local_input=vol_file,
+            input_container=None,
+            output_container=None,
+            modality=None,
+            orientation=None,
+            checkpoint=None,
+            batch_size=True,
+        )
+    with pytest.raises(TypeError, match="batch_size must be an integer"):
+        _resolve_pipeline_run_params(
+            cfg,
+            blob_path=None,
+            series_prefix=None,
+            local_input=vol_file,
+            input_container=None,
+            output_container=None,
+            modality=None,
+            orientation=None,
+            checkpoint=None,
+            batch_size="100",  # type: ignore[arg-type]
+        )
+
+    resolved = _resolve_pipeline_run_params(
+        cfg,
+        blob_path=None,
+        series_prefix=None,
+        local_input=vol_file,
+        input_container=None,
+        output_container=None,
+        modality=None,
+        orientation=None,
+        checkpoint="   ",
+        batch_size=None,
+    )
+    assert resolved["checkpoint"] is None
+
+

@@ -21,6 +21,7 @@ if "medical_segmentation" not in sys.modules:
 from medical_segmentation.config import (
     PipelineConfig,
     config,
+    parse_model_checkpoint_path,
     validate_azure_container_name,
     validate_modality,
     validate_orientation_code,
@@ -93,7 +94,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--config",
         type=Path,
         default=None,
-        help="Optional path to a JSON configuration file to initialize pipeline settings.",
+        help="Optional path to a JSON, YAML, or TOML configuration file to initialize pipeline settings.",
     )
     parser.add_argument(
         "--check-db",
@@ -125,6 +126,7 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--modality",
+        type=lambda v: v.strip().upper(),
         choices=["CT", "CBCT", "MRI"],
         default=config.inference.modality,
         help="Imaging modality for intensity preprocessing.",
@@ -154,14 +156,14 @@ def parse_args(args: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--log-level",
-        type=str,
+        type=lambda v: v.strip().upper(),
         default=config.log_level,
         choices=["DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL"],
         help="Application logging verbosity (default: %(default)s).",
     )
     parser.add_argument(
         "--log-format",
-        type=str,
+        type=lambda v: v.strip().lower(),
         default=config.log_format,
         choices=["text", "json"],
         help="Log output formatting style ('text' or 'json', default: %(default)s).",
@@ -201,6 +203,8 @@ def _resolve_pipeline_run_params(
 ) -> Dict[str, Any]:
     """Validate and resolve effective pipeline execution parameters against active configuration."""
     eff_batch_size = active_config.db.batch_size if batch_size is None else batch_size
+    if isinstance(eff_batch_size, bool) or not isinstance(eff_batch_size, int):
+        raise TypeError(f"batch_size must be an integer, got {type(eff_batch_size).__name__}.")
     if eff_batch_size <= 0:
         raise ValueError(f"batch_size must be a strictly positive integer, got {eff_batch_size}.")
 
@@ -224,7 +228,9 @@ def _resolve_pipeline_run_params(
         validate_azure_container_name(eff_out_container)
 
     eff_checkpoint = (
-        checkpoint if checkpoint is not None else active_config.inference.model_checkpoint_path
+        parse_model_checkpoint_path(checkpoint)
+        if checkpoint is not None
+        else active_config.inference.model_checkpoint_path
     )
 
     clean_blob, clean_prefix, clean_local = validate_input_sources(
