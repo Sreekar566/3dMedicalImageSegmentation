@@ -80,6 +80,8 @@ class VolumeIngester:
     ):
         self.azure_client = azure_client
         if workspace is not None:
+            if not isinstance(workspace, (str, Path)):
+                raise TypeError(f"workspace must be a string or Path, got {type(workspace).__name__}.")
             if not str(workspace).strip():
                 raise ValueError("workspace cannot be an empty path.")
             self.workspace = Path(workspace).resolve()

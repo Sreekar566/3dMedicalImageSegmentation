@@ -25,6 +25,7 @@ from medical_segmentation.config import (
     validate_azure_container_name,
     validate_modality,
     validate_orientation_code,
+    validate_positive_int,
 )
 default_config = config
 from medical_segmentation.diagnostics import (
@@ -202,11 +203,10 @@ def _resolve_pipeline_run_params(
     batch_size: Optional[int],
 ) -> Dict[str, Any]:
     """Validate and resolve effective pipeline execution parameters against active configuration."""
-    eff_batch_size = active_config.db.batch_size if batch_size is None else batch_size
-    if isinstance(eff_batch_size, bool) or not isinstance(eff_batch_size, int):
-        raise TypeError(f"batch_size must be an integer, got {type(eff_batch_size).__name__}.")
-    if eff_batch_size <= 0:
-        raise ValueError(f"batch_size must be a strictly positive integer, got {eff_batch_size}.")
+    eff_batch_size = validate_positive_int(
+        active_config.db.batch_size if batch_size is None else batch_size,
+        "batch_size",
+    )
 
     eff_orientation = validate_orientation_code(
         orientation if orientation is not None else active_config.inference.target_orientation

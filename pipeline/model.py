@@ -6,6 +6,7 @@ Instantiates high-capacity volumetric 3D U-Nets with residual units and Instance
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
@@ -46,23 +47,30 @@ def build_3d_unet(
     Returns:
         Instantiated monai.networks.nets.UNet.
     """
-    if not isinstance(in_channels, int) or in_channels <= 0:
+    if isinstance(in_channels, bool) or not isinstance(in_channels, int) or in_channels <= 0:
         raise ValueError(f"in_channels must be a strictly positive integer, got {in_channels}.")
-    if not isinstance(out_channels, int) or out_channels <= 0:
+    if isinstance(out_channels, bool) or not isinstance(out_channels, int) or out_channels <= 0:
         raise ValueError(f"out_channels must be a strictly positive integer, got {out_channels}.")
-    if not isinstance(num_res_units, int) or num_res_units < 0:
+    if isinstance(num_res_units, bool) or not isinstance(num_res_units, int) or num_res_units < 0:
         raise ValueError(f"num_res_units must be a non-negative integer, got {num_res_units}.")
-    if not isinstance(dropout, (int, float)) or not (0.0 <= float(dropout) <= 1.0):
+    if (
+        isinstance(dropout, bool)
+        or not isinstance(dropout, (int, float))
+        or not math.isfinite(float(dropout))
+        or not (0.0 <= float(dropout) <= 1.0)
+    ):
         raise ValueError(f"dropout must be a float between 0.0 and 1.0, got {dropout}.")
-    if not isinstance(channels, (list, tuple, Sequence)) or len(channels) < 2:
+    if isinstance(channels, (str, bytes)) or not isinstance(channels, Sequence) or len(channels) < 2:
         raise ValueError(f"channels must contain at least 2 resolution levels, got {channels}.")
-    if any(not isinstance(c, int) or c <= 0 for c in channels):
+    if any(isinstance(c, bool) or not isinstance(c, int) or c <= 0 for c in channels):
         raise ValueError(f"All channel dimensions must be strictly positive integers, got {channels}.")
-    if not isinstance(strides, (list, tuple, Sequence)) or len(strides) != len(channels) - 1:
+    if isinstance(strides, (str, bytes)) or not isinstance(strides, Sequence):
+        raise ValueError(f"strides must be a sequence of length {len(channels) - 1}, got {strides!r}.")
+    if len(strides) != len(channels) - 1:
         raise ValueError(
             f"strides length ({len(strides)}) must equal len(channels) - 1 ({len(channels) - 1})."
         )
-    if any(not isinstance(s, int) or s <= 0 for s in strides):
+    if any(isinstance(s, bool) or not isinstance(s, int) or s <= 0 for s in strides):
         raise ValueError(f"All stride values must be strictly positive integers, got {strides}.")
     if not isinstance(norm, str) or not norm.strip():
         raise ValueError(f"norm must be a non-empty string, got {norm!r}.")
@@ -205,6 +213,8 @@ def load_3d_unet(
     Returns:
         Loaded PyTorch model in eval() mode on the specified device.
     """
+    if not isinstance(strict, bool):
+        raise TypeError(f"strict must be a boolean, got {type(strict).__name__}.")
     if not isinstance(device, (str, torch.device)):
         raise TypeError(f"device must be a string or torch.device, got {type(device).__name__}.")
     try:

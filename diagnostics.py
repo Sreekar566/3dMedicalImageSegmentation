@@ -105,7 +105,12 @@ def check_monai() -> Dict[str, Any]:
 def check_workspace(work_dir: Path | str) -> Dict[str, Any]:
     """Verify local filesystem workspace directory existence, permissions, and writability."""
     try:
-        target_dir = Path(work_dir)
+        if not isinstance(work_dir, (str, Path)):
+            raise TypeError(f"work_dir must be a string or Path, got {type(work_dir).__name__}.")
+        cleaned_dir = str(work_dir).strip()
+        if not cleaned_dir:
+            raise ValueError("work_dir cannot be an empty path.")
+        target_dir = Path(cleaned_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         probe_file = target_dir / f".healthcheck_probe_{int(time.time() * 1000)}"
         try:

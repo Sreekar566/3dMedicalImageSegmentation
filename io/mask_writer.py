@@ -106,9 +106,18 @@ class VolumetricMaskWriter:
     """
 
     def __init__(self, default_output_dir: Optional[Path | str] = None):
-        self.default_output_dir = Path(default_output_dir).resolve() if default_output_dir else None
-        if self.default_output_dir is not None:
+        if default_output_dir is not None:
+            if not isinstance(default_output_dir, (str, Path)):
+                raise TypeError(
+                    f"default_output_dir must be a string or Path, got {type(default_output_dir).__name__}."
+                )
+            cleaned_dir = str(default_output_dir).strip()
+            if not cleaned_dir:
+                raise ValueError("default_output_dir cannot be an empty path.")
+            self.default_output_dir: Optional[Path] = Path(cleaned_dir).resolve()
             self.default_output_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self.default_output_dir = None
 
     def write_mask(
         self,

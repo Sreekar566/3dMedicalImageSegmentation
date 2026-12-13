@@ -44,6 +44,7 @@ __all__ = [
     "validate_azure_container_name",
     "validate_modality",
     "validate_orientation_code",
+    "validate_positive_int",
 ]
 
 AZURE_CONTAINER_NAME_REGEX = re.compile(r"^[a-z0-9](?!.*--)[a-z0-9-]{1,61}[a-z0-9]$")
@@ -92,6 +93,15 @@ def validate_orientation_code(v: str) -> str:
             f"one of R/L, one of A/P, and one of S/I (e.g., 'RAS', 'LPS', 'PIR')."
         )
     return v_clean
+
+
+def validate_positive_int(value: Any, field_name: str = "value") -> int:
+    """Validate that value is a strictly positive integer (excluding booleans)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field_name} must be an integer, got {type(value).__name__}.")
+    if value <= 0:
+        raise ValueError(f"{field_name} must be a strictly positive integer, got {value}.")
+    return value
 
 
 def validate_azure_container_name(name: str) -> str:

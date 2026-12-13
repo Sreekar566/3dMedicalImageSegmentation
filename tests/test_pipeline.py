@@ -3147,3 +3147,85 @@ def test_main_cli_case_normalization_and_param_validation(tmp_path: Path) -> Non
     assert resolved["checkpoint"] is None
 
 
+def test_pipeline_strict_bool_and_override_validation(tmp_path: Path) -> None:
+    """Verify strict bool rejection, validate_positive_int, and explicit empty overrides across pipeline."""
+    from medical_segmentation.config import validate_positive_int
+
+    # 1. validate_positive_int helper
+    assert validate_positive_int(1, "batch_size") == 1
+    with pytest.raises(TypeError, match="batch_size must be an integer"):
+        validate_positive_int(True, "batch_size")
+    with pytest.raises(TypeError, match="batch_size must be an integer"):
+        validate_positive_int(1.5, "batch_size")
+    with pytest.raises(ValueError, match="batch_size must be a strictly positive integer"):
+        validate_positive_int(0, "batch_size")
+
+    # 2. build_3d_unet and load_3d_unet reject boolean hyperparameters and invalid strict flag
+    with pytest.raises(ValueError, match="in_channels must be a strictly positive integer"):
+        build_3d_unet(in_channels=True)
+    with pytest.raises(ValueError, match="out_channels must be a strictly positive integer"):
+        build_3d_unet(out_channels=False)
+    with pytest.raises(ValueError, match="num_res_units must be a non-negative integer"):
+        build_3d_unet(num_res_units=False)
+    with pytest.raises(ValueError, match="dropout must be a float between 0.0 and 1.0"):
+        build_3d_unet(dropout=True)
+    with pytest.raises(ValueError, match="All channel dimensions must be strictly positive"):
+        build_3d_unet(channels=(True, 16), strides=(2,))
+    with pytest.raises(ValueError, match="All stride values must be strictly positive"):
+        build_3d_unet(channels=(16, 32), strides=(True,))
+    with pytest.raises(ValueError, match="strides must be a sequence"):
+        build_3d_unet(channels=(16, 32), strides="2")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="strict must be a boolean"):
+        load_3d_unet(strict="yes")  # type: ignore[arg-type]
+
+    # 3. VolumetricMetricsCalculator and bounds helper reject boolean duration/voxel_count
+    from medical_segmentation.pipeline.metrics import compute_spatial_bounds_and_centroid
+
+    arr = np.ones((4, 4, 4), dtype=np.float32)
+    mask = np.zeros((4, 4, 4), dtype=np.uint8)
+    meta = VolumetricMetadata()
+    calc = VolumetricMetricsCalculator()
+    with pytest.raises(ValueError, match="duration_seconds must be a non-negative finite number"):
+        calc.compute_metrics(arr, mask, metadata=meta, duration_seconds=True)
+    with pytest.raises(ValueError, match="voxel_count must be a strictly positive integer"):
+        compute_spatial_bounds_and_centroid(mask.astype(bool), meta, voxel_count=True)
+
+    # 4. PipelineOrchestrator rejects invalid workspace types, bool batch_size, and empty orientation overrides
+    with pytest.raises(TypeError, match="workspace must be a string or Path"):
+        PipelineOrchestrator(workspace=123)  # type: ignore[arg-type]
+
+    cfg = PipelineConfig(
+        work_dir=tmp_path / "ws",
+        inference=InferenceSettings(model_checkpoint_path=tmp_path / "configured.pt", device="cpu"),
+    )
+    orch = PipelineOrchestrator(config=cfg, workspace=tmp_path / "ws")
+
+    with pytest.raises(ValueError, match="Invalid 3D anatomical orientation"):
+        orch.standardize_geometry(target_path=tmp_path, is_dicom_dir=False, orientation="")
+    with pytest.raises(ValueError, match="Invalid 3D anatomical orientation"):
+        orch.run(local_input=tmp_path, orientation="   ")
+    with pytest.raises(TypeError, match="batch_size must be an integer"):
+        orch.run(local_input=tmp_path, batch_size=True)
+    with pytest.raises(TypeError, match="batch_size must be an integer"):
+        orch.persist_to_database(
+            metadata=meta,
+            summary_metrics=SegmentationMetrics(duration_seconds=0.1),
+            slice_generator=iter(()),
+            batch_size=True,
+        )
+
+    # 5. Explicit empty checkpoint string overrides configured model_checkpoint_path with None
+    with patch("medical_segmentation.pipeline.orchestrator.load_3d_unet") as mock_load:
+        mock_model = build_3d_unet(in_channels=1, out_channels=2, channels=(4, 8), strides=(2,), num_res_units=1)
+        mock_load.return_value = mock_model
+        tensor = torch.zeros((1, 1, 8, 8, 8), dtype=torch.float32)
+        orch.execute_inference(tensor, checkpoint="")
+        mock_load.assert_called_once_with(
+            checkpoint_path=None,
+            in_channels=cfg.inference.in_channels,
+            out_channels=cfg.inference.out_channels,
+            device=cfg.inference.device,
+        )
+
+
+

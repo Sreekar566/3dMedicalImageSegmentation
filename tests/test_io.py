@@ -1662,3 +1662,15 @@ def test_safe_parse_float_bytes_and_extract_extra_tags(tmp_path: Path) -> None:
     assert "0.75" in meta.extra_tags["PixelSpacing"]
 
 
+def test_io_workspace_and_output_dir_validation() -> None:
+    """Verify VolumeIngester and VolumetricMaskWriter reject invalid workspace/output_dir types and blank paths."""
+    with pytest.raises(TypeError, match="workspace must be a string or Path"):
+        VolumeIngester(workspace=123)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="default_output_dir must be a string or Path"):
+        VolumetricMaskWriter(default_output_dir=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="default_output_dir cannot be an empty path"):
+        VolumetricMaskWriter(default_output_dir="   ")
+
+
+

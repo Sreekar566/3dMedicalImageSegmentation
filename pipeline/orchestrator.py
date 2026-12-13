@@ -21,9 +21,11 @@ import torch
 from medical_segmentation.config import (
     PipelineConfig,
     config as default_config,
+    parse_model_checkpoint_path,
     validate_azure_container_name,
     validate_modality,
     validate_orientation_code,
+    validate_positive_int,
 )
 from medical_segmentation.io.azure_client import AzureBlobClient
 from medical_segmentation.io.dicom_loader import DicomVolumeLoader, VolumetricMetadata, sitk_to_numpy
@@ -119,6 +121,8 @@ class PipelineOrchestrator:
         self.inference_engine = inference_engine
         self.metrics_calculator = metrics_calculator or VolumetricMetricsCalculator()
         if workspace is not None:
+            if not isinstance(workspace, (str, Path)):
+                raise TypeError(f"workspace must be a string or Path, got {type(workspace).__name__}.")
             if not str(workspace).strip():
                 raise ValueError("workspace cannot be an empty path.")
             self.workspace = Path(workspace).resolve()
@@ -188,7 +192,7 @@ class PipelineOrchestrator:
         modality_clean = validate_modality(modality)
 
         target_orientation = validate_orientation_code(
-            orientation or self.config.inference.target_orientation
+            orientation if orientation is not None else self.config.inference.target_orientation
         )
         if target_orientation != self.volume_loader.target_orientation:
             self.volume_loader = DicomVolumeLoader(target_orientation=target_orientation)
@@ -241,8 +245,13 @@ class PipelineOrchestrator:
             Tuple of (discretized integer mask array, inference duration in seconds).
         """
         if self.inference_engine is None:
+            ckpt_path = (
+                parse_model_checkpoint_path(checkpoint)
+                if checkpoint is not None
+                else self.config.inference.model_checkpoint_path
+            )
             model = load_3d_unet(
-                checkpoint_path=checkpoint or self.config.inference.model_checkpoint_path,
+                checkpoint_path=ckpt_path,
                 in_channels=self.config.inference.in_channels,
                 out_channels=self.config.inference.out_channels,
                 device=self.config.inference.device,
@@ -401,9 +410,10 @@ class PipelineOrchestrator:
             logger.info("Dry-run active; skipped PostgreSQL persistence.")
             return None, None, 0
 
-        effective_batch_size = self.config.db.batch_size if batch_size is None else batch_size
-        if effective_batch_size <= 0:
-            raise ValueError(f"batch_size must be a strictly positive integer, got {effective_batch_size}.")
+        effective_batch_size = validate_positive_int(
+            self.config.db.batch_size if batch_size is None else batch_size,
+            "batch_size",
+        )
         owns_db = False
         db: Optional[Any] = None
         try:
@@ -460,10 +470,10 @@ class PipelineOrchestrator:
         raw_modality = modality if modality is not None else self.config.inference.modality
         modality_clean = validate_modality(raw_modality)
         target_orientation = validate_orientation_code(
-            orientation or self.config.inference.target_orientation
+            orientation if orientation is not None else self.config.inference.target_orientation
         )
-        if batch_size is not None and batch_size <= 0:
-            raise ValueError(f"batch_size must be a strictly positive integer, got {batch_size}.")
+        if batch_size is not None:
+            validate_positive_int(batch_size, "batch_size")
         if input_container is not None:
             validate_azure_container_name(input_container)
         if output_container is not None:

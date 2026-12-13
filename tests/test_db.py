@@ -921,3 +921,40 @@ def test_build_patient_study_truncated_geometry() -> None:
     assert (study.voxel_spacing_x, study.voxel_spacing_y, study.voxel_spacing_z) == (1.0, 1.0, 1.0)
     assert (study.dimensions_x, study.dimensions_y, study.dimensions_z) == (0, 0, 0)
 
+
+def test_db_strict_numeric_bool_and_string_validation(
+    db_manager: DatabaseManager,
+    sample_metrics: SegmentationMetrics,
+) -> None:
+    """Verify db builders and batch helpers reject booleans, non-integers, and invalid run parameters."""
+    label = sample_metrics.labels[0]
+
+    with pytest.raises(TypeError, match="study_id must be an integer"):
+        build_segmentation_run(study_id=True, metrics=sample_metrics, model_name="M", roi_size="R", overlap=0.5, device="cpu")
+    with pytest.raises(ValueError, match="model_name cannot be empty"):
+        build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="   ", roi_size="R", overlap=0.5, device="cpu")
+    with pytest.raises(ValueError, match="roi_size cannot be empty"):
+        build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="M", roi_size="", overlap=0.5, device="cpu")
+    with pytest.raises(ValueError, match="device cannot be empty"):
+        build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="M", roi_size="R", overlap=0.5, device=" ")
+    with pytest.raises(TypeError, match="overlap must be a number"):
+        build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="M", roi_size="R", overlap=True, device="cpu")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="overlap must be a finite float between 0.0 and 1.0"):
+        build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="M", roi_size="R", overlap=1.5, device="cpu")
+
+    with pytest.raises(TypeError, match="run_id must be an integer"):
+        build_volume_metric(run_id=True, label=label)
+    with pytest.raises(TypeError, match="run_id must be an integer"):
+        build_volume_metrics(run_id=True, labels=[label])
+
+    with pytest.raises(TypeError, match="chunk_size must be an integer"):
+        list(chunked_iterable([1, 2, 3], chunk_size=True))
+    with pytest.raises(TypeError, match="chunk_size must be an integer"):
+        list(chunked_iterable([1, 2, 3], chunk_size=1.5))  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="run_id must be an integer"):
+        db_manager.bulk_insert_slice_metrics(run_id=True, slice_generator=iter(()))
+    with pytest.raises(TypeError, match="batch_size must be an integer"):
+        db_manager.bulk_insert_slice_metrics(run_id=1, slice_generator=iter(()), batch_size=True)
+
+

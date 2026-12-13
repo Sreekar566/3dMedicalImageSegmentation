@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import itertools
 import logging
+import math
 from contextlib import contextmanager
 from typing import Any, Dict, Generator, Iterable, Iterator, List, Optional, Tuple
 
@@ -16,7 +17,7 @@ from sqlalchemy import create_engine, insert, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import QueuePool
 
-from medical_segmentation.config import DatabaseSettings
+from medical_segmentation.config import DatabaseSettings, validate_positive_int
 from medical_segmentation.db.models import (
     Base,
     PatientStudy,
@@ -37,6 +38,16 @@ __all__ = [
     "build_volume_metrics",
     "chunked_iterable",
 ]
+
+
+def _validate_non_empty_str(value: Any, field_name: str) -> str:
+    """Validate that value is a non-empty, non-whitespace string."""
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a string, got {type(value).__name__}.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be empty or whitespace only.")
+    return cleaned
 
 
 def build_patient_study(
@@ -111,17 +122,24 @@ def build_segmentation_run(
     Returns:
         Instantiated SegmentationRun model.
     """
-    if not isinstance(study_id, int) or study_id <= 0:
-        raise ValueError(f"study_id must be a strictly positive integer, got {study_id}.")
+    validate_positive_int(study_id, "study_id")
     if metrics is None:
         raise TypeError("metrics must be a SegmentationMetrics instance, got None.")
+    clean_model_name = _validate_non_empty_str(model_name, "model_name")
+    clean_roi_size = _validate_non_empty_str(roi_size, "roi_size")
+    clean_device = _validate_non_empty_str(device, "device")
+    if isinstance(overlap, bool) or not isinstance(overlap, (int, float)):
+        raise TypeError(f"overlap must be a number, got {type(overlap).__name__}.")
+    overlap_val = float(overlap)
+    if not math.isfinite(overlap_val) or not (0.0 <= overlap_val <= 1.0):
+        raise ValueError(f"overlap must be a finite float between 0.0 and 1.0, got {overlap}.")
 
     return SegmentationRun(
         study_id=study_id,
-        model_name=model_name,
-        roi_size=roi_size,
-        overlap=overlap,
-        device=device,
+        model_name=clean_model_name,
+        roi_size=clean_roi_size,
+        overlap=overlap_val,
+        device=clean_device,
         duration_seconds=metrics.duration_seconds,
         output_mask_blob_uri=output_mask_blob_uri,
     )
@@ -142,8 +160,7 @@ def build_volume_metric(
     Returns:
         Instantiated VolumeMetric model.
     """
-    if not isinstance(run_id, int) or run_id <= 0:
-        raise ValueError(f"run_id must be a strictly positive integer, got {run_id}.")
+    validate_positive_int(run_id, "run_id")
     if label is None or not isinstance(label, LabelSummaryMetric):
         raise TypeError(f"label must be a LabelSummaryMetric instance, got {type(label).__name__}.")
 
@@ -190,8 +207,7 @@ def build_volume_metrics(
     Returns:
         List of instantiated VolumeMetric models.
     """
-    if not isinstance(run_id, int) or run_id <= 0:
-        raise ValueError(f"run_id must be a strictly positive integer, got {run_id}.")
+    validate_positive_int(run_id, "run_id")
     if labels is None:
         return []
     return [build_volume_metric(run_id=run_id, label=label) for label in labels]
@@ -209,8 +225,7 @@ def chunked_iterable(iterable: Iterable[Any], chunk_size: int = 500) -> Generato
     Yields:
         Lists of up to chunk_size items.
     """
-    if chunk_size <= 0:
-        raise ValueError(f"chunk_size must be a strictly positive integer, got {chunk_size}.")
+    validate_positive_int(chunk_size, "chunk_size")
     iterator = iter(iterable)
     while True:
         chunk = list(itertools.islice(iterator, chunk_size))
@@ -380,11 +395,11 @@ class DatabaseManager:
         Returns:
             Total number of slice metric rows successfully persisted.
         """
-        if not isinstance(run_id, int) or run_id <= 0:
-            raise ValueError(f"run_id must be a strictly positive integer, got {run_id}.")
-        effective_batch_size = self.settings.batch_size if batch_size is None else batch_size
-        if effective_batch_size <= 0:
-            raise ValueError(f"batch_size must be a strictly positive integer, got {effective_batch_size}.")
+        validate_positive_int(run_id, "run_id")
+        effective_batch_size = validate_positive_int(
+            self.settings.batch_size if batch_size is None else batch_size,
+            "batch_size",
+        )
         logger.info(
             "Beginning chunked batched insert for run_id=%d (batch_size=%d rows/chunk)...",
             run_id,

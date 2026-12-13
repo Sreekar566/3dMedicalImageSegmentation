@@ -514,3 +514,19 @@ def test_run_health_check_typeerror_fallback_handling() -> None:
 
     exit_code = run_health_check(check_db=True, check_azure=True, health_checker=legacy_health_checker)
     assert exit_code == 0
+
+
+def test_check_workspace_rejects_empty_and_non_path_inputs() -> None:
+    """Verify check_workspace rejects empty strings, whitespace, and non-path types."""
+    res_empty = check_workspace("")
+    assert res_empty["status"] == "error"
+    assert "empty path" in res_empty["error"]
+
+    res_ws = check_workspace("   ")
+    assert res_ws["status"] == "error"
+    assert "empty path" in res_ws["error"]
+
+    res_type = check_workspace(123)  # type: ignore[arg-type]
+    assert res_type["status"] == "error"
+    assert "string or Path" in res_type["error"]
+

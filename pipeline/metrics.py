@@ -144,7 +144,7 @@ def compute_spatial_bounds_and_centroid(
     """
     if metadata is None:
         raise TypeError("metadata must be a VolumetricMetadata instance, got None.")
-    if not isinstance(voxel_count, (int, np.integer)) or voxel_count <= 0:
+    if isinstance(voxel_count, bool) or not isinstance(voxel_count, (int, np.integer)) or voxel_count <= 0:
         raise ValueError(f"voxel_count must be a strictly positive integer, got {voxel_count}.")
 
     z_counts = np.sum(label_mask, axis=(1, 2))
@@ -396,7 +396,12 @@ class VolumetricMetricsCalculator:
         logger.info("Extracting quantitative volumetric metrics...")
         if metadata is None:
             raise TypeError("metadata must be a VolumetricMetadata instance, got None.")
-        if not isinstance(duration_seconds, (int, float)) or not math.isfinite(duration_seconds) or duration_seconds < 0.0:
+        if (
+            isinstance(duration_seconds, bool)
+            or not isinstance(duration_seconds, (int, float))
+            or not math.isfinite(duration_seconds)
+            or duration_seconds < 0.0
+        ):
             raise ValueError(f"duration_seconds must be a non-negative finite number, got {duration_seconds}.")
         self.validate_arrays(raw_array, mask_array)
 
