@@ -130,8 +130,9 @@ Designed for automated, high-throughput volumetric processing of 3D CBCT, CT, an
 
 ### 5. Structured JSON & Cloud Logging Telemetry
 - **Cloud-Ready JSON Logs**: Produces single-line JSON log events for cloud ingestion (Azure Monitor, AWS CloudWatch, Datadog, Elastic) with ISO-8601 UTC timestamps, log level, caller module/function/line, process/thread IDs, and contextual metadata.
+- **Correlation Context & Credential Redaction**: Uses `contextvars`-backed `log_context` to attach `correlation_id`, `modality`, `orientation`, and `study_uid` across pipeline stages, while `SensitiveDataFilter` automatically masks database passwords, Azure Storage keys, and SAS tokens.
 - **Traceback Ingestion**: Formats exceptions into a structured `exception` object (`type`, `message`, `traceback`), preventing multi-line stack trace corruption in container log aggregators.
-- **Configurable Outputs**: Supports console stdout (`--log-format text` or `--log-format json`) and persistent file logging (`--log-file /path/to/log.jsonl` or `LOG_FILE` environment variable).
+- **Configurable Rotating Outputs**: Supports console stdout (`--log-format text` or `--log-format json`) and size-rotating persistent file logging (`--log-file /path/to/log.jsonl`, `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT`).
 
 ---
 

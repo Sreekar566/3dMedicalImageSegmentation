@@ -37,8 +37,11 @@ from medical_segmentation.io.volume_ingester import validate_input_sources
 from medical_segmentation.logging_config import (
     StandardTextFormatter,
     StructuredJsonFormatter,
+    clear_log_context,
     configure_logging,
+    get_log_context,
     get_logger,
+    log_context,
 )
 from medical_segmentation.pipeline import PipelineOrchestrator, PipelineResult
 
@@ -47,8 +50,11 @@ __all__ = [
     "StructuredJsonFormatter",
     "check_azure",
     "check_system_health",
+    "clear_log_context",
     "configure_logging",
+    "get_log_context",
     "get_logger",
+    "log_context",
     "main",
     "parse_args",
     "run_health_check",
@@ -59,6 +65,8 @@ configure_logging(
     level=config.log_level,
     log_format=config.log_format,
     log_file=config.log_file,
+    max_bytes=config.log_max_bytes,
+    backup_count=config.log_backup_count,
 )
 logger = get_logger("3dMedicalImageSegmentation.main")
 
@@ -396,6 +404,8 @@ def _configure_cli_logging(
             level=eff_log_level,
             log_format=eff_log_format,
             log_file=eff_log_file,
+            max_bytes=active_config.log_max_bytes,
+            backup_count=active_config.log_backup_count,
         )
 
 

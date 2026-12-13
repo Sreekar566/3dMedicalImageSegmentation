@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import logging.handlers
 import sys
 from pathlib import Path
 from typing import Any, Dict
@@ -15,16 +16,23 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import SimpleITK as sitk
 import torch
 from pydantic import ValidationError
 
 from medical_segmentation.config import PipelineConfig
 from medical_segmentation.logging_config import (
+    ContextFilter,
+    SensitiveDataFilter,
     StandardTextFormatter,
     StructuredJsonFormatter,
     _safe_json_serializer,
+    clear_log_context,
     configure_logging,
+    get_log_context,
     get_logger,
+    log_context,
+    redact_sensitive_text,
 )
 from medical_segmentation.main import main, parse_args
 
@@ -501,4 +509,222 @@ def test_configure_logging_force_false_preserves_handlers() -> None:
     configure_logging(level="INFO", force=False, root_logger_name=custom_logger_name)
     assert dummy_handler in logger.handlers
     assert len(logger.handlers) > initial_count
+
+
+def test_log_context_nesting_and_restoration() -> None:
+    """Verify log_context supports nested scopes, ignores None values, and restores on exit/error."""
+    clear_log_context()
+    assert get_log_context() == {}
+
+    with log_context(correlation_id="run-123", modality="CT", optional_tag=None) as outer:
+        assert outer == {"correlation_id": "run-123", "modality": "CT"}
+        assert get_log_context() == {"correlation_id": "run-123", "modality": "CT"}
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with log_context(study_uid="1.2.3", modality="MRI"):
+                assert get_log_context() == {
+                    "correlation_id": "run-123",
+                    "modality": "MRI",
+                    "study_uid": "1.2.3",
+                }
+                raise RuntimeError("boom")
+
+        # Inner overrides and exceptions must not leak into outer scope
+        assert get_log_context() == {"correlation_id": "run-123", "modality": "CT"}
+
+    assert get_log_context() == {}
+
+
+def test_context_filter_injects_context_without_overwriting_extra(capsys: pytest.CaptureFixture) -> None:
+    """Verify ContextFilter attaches active context to JSON and text logs while respecting explicit extra."""
+    clear_log_context()
+    logger = configure_logging(
+        level="INFO",
+        log_format="json",
+        root_logger_name="test_context_json_logger",
+        force=True,
+    )
+
+    with log_context(correlation_id="corr-abc", study_uid="study-001"):
+        logger.info("Executing step", extra={"study_uid": "explicit-override"})
+
+    out = capsys.readouterr().out.strip()
+    payload = json.loads(out)
+    assert payload["extra"]["correlation_id"] == "corr-abc"
+    assert payload["extra"]["study_uid"] == "explicit-override"
+
+    # Also verify StandardTextFormatter displays bound context
+    text_logger = configure_logging(
+        level="INFO",
+        log_format="text",
+        root_logger_name="test_context_text_logger",
+        force=True,
+    )
+    with log_context(correlation_id="corr-xyz"):
+        text_logger.info("Text context probe")
+
+    text_out = capsys.readouterr().out.strip()
+    assert "correlation_id=corr-xyz" in text_out
+
+
+def test_sensitive_data_redaction_and_filter(capsys: pytest.CaptureFixture) -> None:
+    """Verify credentials in DB URLs, Azure connection strings, SAS URLs, and tracebacks are redacted."""
+    db_url = "postgresql+psycopg2://meduser:SuperSecret123!@db.postgres.azure.com:5432/medical_imaging"
+    assert "SuperSecret123!" not in redact_sensitive_text(db_url)
+    assert "postgresql+psycopg2://meduser:***@db.postgres.azure.com:5432/medical_imaging" == redact_sensitive_text(db_url)
+
+    conn_str = "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=rawSecretKey==;SharedAccessSignature=sv=2023&sig=abc"
+    redacted_conn = redact_sensitive_text(conn_str)
+    assert "rawSecretKey==" not in redacted_conn
+    assert "AccountKey=***" in redacted_conn
+    assert "SharedAccessSignature=***" in redacted_conn
+
+    sas_url = "https://acct.blob.core.windows.net/in/vol.nii.gz?sv=2023-01-01&sig=SecretSigToken"
+    redacted_sas = redact_sensitive_text(sas_url)
+    assert "SecretSigToken" not in redacted_sas
+    assert "sig=***" in redacted_sas
+
+    # End-to-end JSON logging with tuple args, dict args, extra fields, and exception traceback
+    json_logger = configure_logging(
+        level="INFO",
+        log_format="json",
+        root_logger_name="test_redaction_json_logger",
+        force=True,
+    )
+    json_logger.info("Connecting to %s", db_url, extra={"endpoint": sas_url})
+    json_logger.info("Mapping %(url)s", {"url": db_url})
+    try:
+        raise RuntimeError(f"Failed connecting with {conn_str}")
+    except RuntimeError:
+        json_logger.error("Connection failure", exc_info=True)
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert len(lines) == 3
+    assert "SuperSecret123!" not in lines[0]["message"]
+    assert "SecretSigToken" not in lines[0]["extra"]["endpoint"]
+    assert "SuperSecret123!" not in lines[1]["message"]
+    assert "rawSecretKey==" not in lines[2]["exception"]["message"]
+    assert "rawSecretKey==" not in lines[2]["exception"]["traceback"]
+
+    # Standalone filter unit check for ContextFilter and SensitiveDataFilter
+    ctx_filter = ContextFilter()
+    sec_filter = SensitiveDataFilter()
+    rec = logging.LogRecord(
+        name="standalone",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Token AccountKey=secret123",
+        args=(),
+        exc_info=None,
+    )
+    with log_context(correlation_id="c-1"):
+        assert ctx_filter.filter(rec) is True
+    assert sec_filter.filter(rec) is True
+    assert getattr(rec, "correlation_id") == "c-1"
+    assert "secret123" not in rec.msg
+
+
+def test_configure_logging_rotating_and_non_rotating_file_handlers(tmp_path: Path) -> None:
+    """Verify configure_logging uses RotatingFileHandler by default and FileHandler when max_bytes=0."""
+    rotating_path = tmp_path / "logs" / "rotating.log"
+    rot_logger = configure_logging(
+        level="INFO",
+        log_format="text",
+        log_file=rotating_path,
+        root_logger_name="test_rotating_logger",
+        force=True,
+        max_bytes=160,
+        backup_count=2,
+    )
+
+    rot_handlers = [h for h in rot_logger.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
+    assert len(rot_handlers) == 1
+
+    for idx in range(15):
+        rot_logger.info("Volumetric pipeline event number %02d with payload padding", idx)
+    for h in rot_logger.handlers:
+        h.close()
+
+    assert rotating_path.exists()
+    assert (tmp_path / "logs" / "rotating.log.1").exists()
+
+    # Non-rotating fallback when max_bytes=0
+    plain_path = tmp_path / "logs" / "plain.log"
+    plain_logger = configure_logging(
+        level="INFO",
+        log_format="text",
+        log_file=plain_path,
+        root_logger_name="test_plain_file_logger",
+        force=True,
+        max_bytes=0,
+        backup_count=0,
+    )
+    plain_handlers = [
+        h
+        for h in plain_logger.handlers
+        if type(h) is logging.FileHandler
+    ]
+    assert len(plain_handlers) == 1
+    for h in plain_logger.handlers:
+        h.close()
+
+
+def test_configure_logging_and_config_rotation_validation() -> None:
+    """Verify configure_logging and PipelineConfig reject negative or boolean rotation settings."""
+    with pytest.raises(ValueError, match="non-negative integer"):
+        configure_logging(root_logger_name="test_bad_bytes", max_bytes=-1)
+    with pytest.raises(TypeError, match="must be an integer"):
+        configure_logging(root_logger_name="test_bool_bytes", max_bytes=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-negative integer"):
+        configure_logging(root_logger_name="test_bad_backup", backup_count=-2)
+
+    cfg = PipelineConfig(log_max_bytes=2048, log_backup_count=3)
+    assert cfg.log_max_bytes == 2048
+    assert cfg.log_backup_count == 3
+
+    with pytest.raises(ValidationError):
+        PipelineConfig(log_max_bytes=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        PipelineConfig(log_backup_count=-1)
+
+
+def test_orchestrator_run_binds_correlation_context(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """Verify PipelineOrchestrator.run binds correlation_id, modality, and orientation in logs."""
+    from medical_segmentation.pipeline.orchestrator import PipelineOrchestrator
+
+    vol_path = tmp_path / "ctx_scan.nii.gz"
+    sitk_img = sitk.GetImageFromArray(np.zeros((32, 32, 32), dtype=np.float32))
+    sitk.WriteImage(sitk_img, str(vol_path))
+
+    orch_logger = configure_logging(
+        level="INFO",
+        log_format="json",
+        root_logger_name="medical_segmentation.pipeline.orchestrator",
+        force=True,
+    )
+    prev_propagate = orch_logger.propagate
+    orch_logger.propagate = False
+    try:
+        capsys.readouterr()
+
+        cfg = PipelineConfig(work_dir=tmp_path / "work")
+        cfg.inference.target_spacing = None
+        cfg.inference.roi_size = (32, 32, 32)
+
+        with PipelineOrchestrator(config=cfg) as orchestrator:
+            orchestrator.run(local_input=vol_path, modality="CT", orientation="RAS", dry_run=True)
+
+        lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+        assert len(lines) > 0
+        assert all("correlation_id" in entry.get("extra", {}) for entry in lines)
+        assert lines[0]["extra"]["modality"] == "CT"
+        assert lines[0]["extra"]["orientation"] == "RAS"
+        assert any(entry.get("extra", {}).get("study_uid") == "ctx_scan" for entry in lines)
+        assert get_log_context() == {}
+    finally:
+        orch_logger.propagate = prev_propagate
+        for h in list(orch_logger.handlers):
+            orch_logger.removeHandler(h)
+            h.close()
 

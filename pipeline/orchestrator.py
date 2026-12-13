@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional, Tuple
@@ -31,6 +32,7 @@ from medical_segmentation.io.azure_client import AzureBlobClient
 from medical_segmentation.io.dicom_loader import DicomVolumeLoader, VolumetricMetadata, sitk_to_numpy
 from medical_segmentation.io.mask_writer import VolumetricMaskWriter, save_mask_as_nifti
 from medical_segmentation.io.volume_ingester import VolumeIngester, validate_input_sources
+from medical_segmentation.logging_config import log_context
 from medical_segmentation.pipeline.inference import SlidingWindowInferenceEngine
 from medical_segmentation.pipeline.metrics import (
     SegmentationMetrics,
@@ -479,77 +481,84 @@ class PipelineOrchestrator:
         if output_container is not None:
             validate_azure_container_name(output_container)
 
-        logger.info("=== Step 1: Volume Ingestion ===")
-        target_path, is_dicom_dir = self.ingest_volume(
-            blob_path=blob_path,
-            series_prefix=series_prefix,
-            local_input=local_input,
-            input_container=input_container,
-        )
-
-        logger.info("=== Step 2: Spatial Standardization (sitk.DICOMOrient -> %s) ===", target_orientation)
-        sitk_image, metadata = self.standardize_geometry(
-            target_path=target_path,
-            is_dicom_dir=is_dicom_dir,
+        correlation_id = uuid.uuid4().hex[:12]
+        with log_context(
+            correlation_id=correlation_id,
             modality=modality_clean,
             orientation=target_orientation,
-        )
-
-        logger.info("=== Step 3: MONAI Volumetric Transformation Pipeline ===")
-        volume_tensor = self.prepare_tensor(sitk_image=sitk_image, modality=modality_clean)
-
-        logger.info("=== Step 4: MONAI 3D Sliding-Window Volumetric Inference ===")
-        mask_array, inference_duration = self.execute_inference(
-            volume_tensor=volume_tensor,
-            checkpoint=checkpoint,
-        )
-        raw_array = sitk_to_numpy(sitk_image)
-        if mask_array.shape != raw_array.shape:
-            logger.info(
-                "Resampling predicted mask from %s back to native volume shape %s.",
-                mask_array.shape,
-                raw_array.shape,
+        ):
+            logger.info("=== Step 1: Volume Ingestion ===")
+            target_path, is_dicom_dir = self.ingest_volume(
+                blob_path=blob_path,
+                series_prefix=series_prefix,
+                local_input=local_input,
+                input_container=input_container,
             )
-            mask_array = resample_mask_to_shape(mask_array, target_shape=raw_array.shape)
 
-        logger.info("=== Step 5: Quantitative Metric Extraction ===")
-        summary_metrics, slice_generator = self.extract_metrics(
-            raw_array=raw_array,
-            mask_array=mask_array,
-            metadata=metadata,
-            inference_duration=inference_duration,
-        )
+            logger.info("=== Step 2: Spatial Standardization (sitk.DICOMOrient -> %s) ===", target_orientation)
+            sitk_image, metadata = self.standardize_geometry(
+                target_path=target_path,
+                is_dicom_dir=is_dicom_dir,
+                modality=modality_clean,
+                orientation=target_orientation,
+            )
 
-        logger.info("=== Step 6: Export Segmentation Mask ===")
-        local_mask_path, output_blob_uri = self.export_mask(
-            mask_array=mask_array,
-            reference_image=sitk_image,
-            metadata=metadata,
-            output_container=output_container,
-            dry_run=dry_run,
-        )
+            with log_context(study_uid=metadata.study_instance_uid or None):
+                logger.info("=== Step 3: MONAI Volumetric Transformation Pipeline ===")
+                volume_tensor = self.prepare_tensor(sitk_image=sitk_image, modality=modality_clean)
 
-        logger.info("=== Step 7: PostgreSQL Database Ingestion ===")
-        study_id, run_id, slices_inserted = self.persist_to_database(
-            metadata=metadata,
-            summary_metrics=summary_metrics,
-            slice_generator=slice_generator,
-            output_blob_uri=output_blob_uri,
-            batch_size=batch_size,
-            dry_run=dry_run,
-        )
+                logger.info("=== Step 4: MONAI 3D Sliding-Window Volumetric Inference ===")
+                mask_array, inference_duration = self.execute_inference(
+                    volume_tensor=volume_tensor,
+                    checkpoint=checkpoint,
+                )
+                raw_array = sitk_to_numpy(sitk_image)
+                if mask_array.shape != raw_array.shape:
+                    logger.info(
+                        "Resampling predicted mask from %s back to native volume shape %s.",
+                        mask_array.shape,
+                        raw_array.shape,
+                    )
+                    mask_array = resample_mask_to_shape(mask_array, target_shape=raw_array.shape)
 
-        total_duration = time.perf_counter() - total_start
-        logger.info("=== Pipeline Completed Successfully in %.2f seconds ===", total_duration)
+                logger.info("=== Step 5: Quantitative Metric Extraction ===")
+                summary_metrics, slice_generator = self.extract_metrics(
+                    raw_array=raw_array,
+                    mask_array=mask_array,
+                    metadata=metadata,
+                    inference_duration=inference_duration,
+                )
 
-        return PipelineResult(
-            summary_metrics=summary_metrics,
-            mask_array=mask_array,
-            local_mask_path=local_mask_path,
-            output_blob_uri=output_blob_uri,
-            study_id=study_id,
-            run_id=run_id,
-            slices_inserted=slices_inserted,
-            duration_seconds=total_duration,
-            metadata=metadata,
-        )
+                logger.info("=== Step 6: Export Segmentation Mask ===")
+                local_mask_path, output_blob_uri = self.export_mask(
+                    mask_array=mask_array,
+                    reference_image=sitk_image,
+                    metadata=metadata,
+                    output_container=output_container,
+                    dry_run=dry_run,
+                )
+
+                logger.info("=== Step 7: PostgreSQL Database Ingestion ===")
+                study_id, run_id, slices_inserted = self.persist_to_database(
+                    metadata=metadata,
+                    summary_metrics=summary_metrics,
+                    slice_generator=slice_generator,
+                    output_blob_uri=output_blob_uri,
+                    batch_size=batch_size,
+                    dry_run=dry_run,
+                )
+
+                total_duration = time.perf_counter() - total_start
+                logger.info("=== Pipeline Completed Successfully in %.2f seconds ===", total_duration)
+
+                return PipelineResult(
+                    summary_metrics=summary_metrics,
+                    mask_array=mask_array,
+                    local_mask_path=local_mask_path,
+                    output_blob_uri=output_blob_uri,
+                    study_id=study_id,
+                    run_id=run_id,
+                    slices_inserted=slices_inserted,
+                    duration_seconds=total_duration,
+                    metadata=metadata,
+                )

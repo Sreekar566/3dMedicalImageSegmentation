@@ -550,6 +550,21 @@ class PipelineConfig(BaseSettings):
         default=None,
         description="Optional local filesystem destination for persistent log records.",
     )
+    log_max_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=0,
+        description="Maximum log file size in bytes before rotation (0 disables rotation).",
+    )
+    log_backup_count: int = Field(
+        default=5,
+        ge=0,
+        description="Number of rotated backup log files to retain.",
+    )
+
+    @field_validator("log_max_bytes", "log_backup_count", mode="before")
+    @classmethod
+    def reject_bool_numbers(cls, v: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_input(v, info)
 
     @field_validator("work_dir", mode="before")
     @classmethod
