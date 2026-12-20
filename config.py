@@ -6,6 +6,7 @@ PostgreSQL database connection pooling, and MONAI 3D sliding-window inference.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
@@ -42,12 +43,16 @@ __all__ = [
     "parse_roi_size",
     "parse_target_spacing",
     "validate_azure_container_name",
+    "validate_db_host",
     "validate_modality",
     "validate_orientation_code",
     "validate_positive_int",
 ]
 
 AZURE_CONTAINER_NAME_REGEX = re.compile(r"^[a-z0-9](?!.*--)[a-z0-9-]{1,61}[a-z0-9]$")
+_DB_HOST_REGEX = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)*$"
+)
 VALID_MODALITIES: Tuple[str, ...] = ("CT", "CBCT", "MRI")
 
 
@@ -102,6 +107,44 @@ def validate_positive_int(value: Any, field_name: str = "value") -> int:
     if value <= 0:
         raise ValueError(f"{field_name} must be a strictly positive integer, got {value}.")
     return value
+
+
+def validate_db_host(host: str) -> str:
+    """
+    Validate a PostgreSQL host string (hostname, IPv4, or IPv6 literal) and normalize
+    bracketed IPv6 literals to their canonical unbracketed form.
+
+    Rejects URL delimiters, embedded schemes/ports, whitespace, and control characters
+    to prevent connection URL injection (e.g., overriding sslmode).
+    """
+    if not isinstance(host, str):
+        raise TypeError(f"host must be a string, got {type(host).__name__}.")
+    cleaned = host.strip()
+    if not cleaned:
+        raise ValueError("Database host cannot be empty or whitespace only.")
+
+    is_bracketed = cleaned.startswith("[") and cleaned.endswith("]")
+    candidate = cleaned[1:-1] if is_bracketed else cleaned
+    if ":" in candidate or is_bracketed:
+        if "%" in candidate:
+            raise ValueError(
+                f"Invalid database host '{host}': IPv6 zone identifiers are not supported."
+            )
+        try:
+            ipaddress.IPv6Address(candidate)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid database host '{host}'. Must be a valid hostname, IPv4 address, "
+                f"or IPv6 address without a scheme or port."
+            ) from exc
+        return candidate
+
+    if _DB_HOST_REGEX.fullmatch(cleaned) is None:
+        raise ValueError(
+            f"Invalid database host '{host}'. Must be a valid hostname, IPv4 address, "
+            f"or IPv6 address without whitespace, schemes, ports, or URL delimiters."
+        )
+    return cleaned
 
 
 def validate_azure_container_name(name: str) -> str:
@@ -381,7 +424,12 @@ class DatabaseSettings(BaseSettings):
             return v.lower().strip()
         return v
 
-    @field_validator("host", "name", "user")
+    @field_validator("host")
+    @classmethod
+    def validate_host(cls, v: Any) -> str:
+        return validate_db_host(v)
+
+    @field_validator("name", "user")
     @classmethod
     def validate_non_empty_strings(cls, v: Any, info: ValidationInfo) -> str:
         if not isinstance(v, str):
@@ -396,7 +444,8 @@ class DatabaseSettings(BaseSettings):
         """Construct the psycopg2 connection URL with required Azure SSL parameters."""
         encoded_user = urllib.parse.quote_plus(self.user.strip())
         encoded_password = urllib.parse.quote_plus(self.password)
-        encoded_host = self.host.strip()
+        clean_host = validate_db_host(self.host)
+        encoded_host = f"[{clean_host}]" if ":" in clean_host else clean_host
         encoded_name = urllib.parse.quote_plus(self.name.strip())
         return (
             f"postgresql+psycopg2://{encoded_user}:{encoded_password}@"

@@ -16,7 +16,7 @@ from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import QueuePool
 
-from medical_segmentation.config import DatabaseSettings
+from medical_segmentation.config import DatabaseSettings, validate_db_host
 from medical_segmentation.db import (
     Base,
     DatabaseManager,
@@ -956,5 +956,58 @@ def test_db_strict_numeric_bool_and_string_validation(
         db_manager.bulk_insert_slice_metrics(run_id=True, slice_generator=iter(()))
     with pytest.raises(TypeError, match="batch_size must be an integer"):
         db_manager.bulk_insert_slice_metrics(run_id=1, slice_generator=iter(()), batch_size=True)
+
+
+def test_validate_db_host_and_connection_url_safety() -> None:
+    """Verify database host validation blocks URL injection and properly brackets IPv6 literals."""
+    # Valid hostnames, Docker service names, IPv4, and single-label hosts
+    assert validate_db_host("  db  ") == "db"
+    assert validate_db_host("localhost") == "localhost"
+    assert validate_db_host("127.0.0.1") == "127.0.0.1"
+    assert validate_db_host("my-azure-db.postgres.database.azure.com") == "my-azure-db.postgres.database.azure.com"
+
+    # IPv6 literals normalize to unbracketed host and are bracketed in connection_url
+    ipv6_plain = DatabaseSettings(host="::1", port=5432, name="med_db", user="u", password="p", sslmode="require")
+    assert ipv6_plain.host == "::1"
+    assert ipv6_plain.connection_url == "postgresql+psycopg2://u:p@[::1]:5432/med_db?sslmode=require"
+
+    ipv6_bracketed = DatabaseSettings(host="[2001:db8::1]", port=5433, name="med_db", user="u", password="p", sslmode="verify-full")
+    assert ipv6_bracketed.host == "2001:db8::1"
+    assert ipv6_bracketed.connection_url == "postgresql+psycopg2://u:p@[2001:db8::1]:5433/med_db?sslmode=verify-full"
+
+    # Non-string and empty values rejected
+    with pytest.raises(TypeError, match="host must be a string"):
+        validate_db_host(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Database host cannot be empty"):
+        validate_db_host("   ")
+
+    # Reject URL injection, schemes, embedded ports, whitespace, brackets, and zone IDs
+    invalid_hosts = [
+        "db.example.com/other?sslmode=disable#",
+        "db.example.com?sslmode=disable",
+        "user@db.example.com",
+        "db.example.com:5432",
+        "postgresql://db.example.com",
+        "db server",
+        "db\nserver",
+        "db..example.com",
+        ".example.com",
+        "example.com.",
+        "-leading.example.com",
+        "trailing-.example.com",
+        "[127.0.0.1]",
+        "[::1",
+        "fe80::1%eth0",
+        "::1::2",
+    ]
+    for bad_host in invalid_hosts:
+        with pytest.raises(ValueError, match="Invalid database host"):
+            DatabaseSettings(host=bad_host)
+
+    # Guard against post-construction mutation when building connection_url
+    mutable_cfg = DatabaseSettings(host="localhost")
+    mutable_cfg.host = "evil.example.com/other?sslmode=disable#"
+    with pytest.raises(ValueError, match="Invalid database host"):
+        _ = mutable_cfg.connection_url
 
 
