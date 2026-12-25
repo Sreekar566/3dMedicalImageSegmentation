@@ -728,3 +728,125 @@ def test_orchestrator_run_binds_correlation_context(tmp_path: Path, capsys: pyte
             orch_logger.removeHandler(h)
             h.close()
 
+
+def test_sensitive_data_filter_preserves_percent_format_args(capsys: pytest.CaptureFixture) -> None:
+    """Verify SensitiveDataFilter interpolates %-format args before redacting to avoid TypeError and stderr leaks."""
+    text_logger = configure_logging(
+        level="ERROR",
+        log_format="text",
+        root_logger_name="test_redaction_percent_text",
+        force=True,
+    )
+    text_logger.error("Auth failed: Password=%s", "SuperSecret123")
+    text_logger.error(
+        "DB URL: postgresql+psycopg2://%s:%s@%s:5432/med",
+        "admin",
+        "SuperSecret456",
+        "db.example.com",
+    )
+    text_logger.error("SAS URL: %s?sv=2023&sig=%s", "https://acct.blob.core.windows.net/c/b", "SecretSig789")
+    text_logger.error("Failed: %s", RuntimeError("AccountKey=RawErrKey=="))
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "SuperSecret123" not in captured.out
+    assert "SuperSecret456" not in captured.out
+    assert "SecretSig789" not in captured.out
+    assert "RawErrKey==" not in captured.out
+    assert "Auth failed: Password=***" in captured.out
+    assert "DB URL: postgresql+psycopg2://admin:***@db.example.com:5432/med" in captured.out
+    assert "sig=***" in captured.out
+    assert "AccountKey=***" in captured.out
+
+    # JSON logger retains non-secret interpolated args and clears dict args
+    json_logger = configure_logging(
+        level="ERROR",
+        log_format="json",
+        root_logger_name="test_redaction_percent_json",
+        force=True,
+    )
+    json_logger.error(
+        "DB URL: postgresql+psycopg2://%s:%s@%s:5432/med",
+        "admin",
+        "JsonSecret1",
+        "db.example.com",
+    )
+    json_logger.error(
+        "User=%(user)s Password=%(pw)s",
+        {"user": "alice", "pw": "JsonSecret2"},
+    )
+    json_logger.error("100%% complete with AccountKey=%s", "JsonSecret3")
+
+    captured_json = capsys.readouterr()
+    assert captured_json.err == ""
+    lines = [json.loads(line) for line in captured_json.out.strip().splitlines()]
+    assert lines[0]["message"] == "DB URL: postgresql+psycopg2://admin:***@db.example.com:5432/med"
+    assert lines[1]["message"] == "User=alice Password=***"
+    assert lines[2]["message"] == "100% complete with AccountKey=***"
+
+
+def test_sensitive_data_filter_idempotent_and_malformed_args_fallback() -> None:
+    """Verify filter is idempotent across handlers and falls back cleanly on malformed format args."""
+    sec_filter = SensitiveDataFilter()
+
+    # 1. Valid record filtered twice (simulating multiple handlers) with literal '%' after interpolation
+    valid_rec = logging.LogRecord(
+        name="multi",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Progress 100%% Password=%s",
+        args=("TopSecret",),
+        exc_info=None,
+    )
+    assert sec_filter.filter(valid_rec) is True
+    assert valid_rec.msg == "Progress 100% Password=***"
+    assert valid_rec.args == ()
+    assert sec_filter.filter(valid_rec) is True
+    assert valid_rec.msg == "Progress 100% Password=***"
+    assert valid_rec.getMessage() == "Progress 100% Password=***"
+
+    # 2. Dict record clears args after interpolation
+    dict_rec = logging.LogRecord(
+        name="dict_ok",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Password=%(pw)s host=%(host)s",
+        args=None,
+        exc_info=None,
+    )
+    dict_rec.args = {"pw": "DictSecret", "host": "db.local"}
+    assert sec_filter.filter(dict_rec) is True
+    assert dict_rec.msg == "Password=*** host=db.local"
+    assert dict_rec.args == ()
+
+    # 3. Malformed tuple args trigger fallback redaction
+    bad_tuple_rec = logging.LogRecord(
+        name="bad_tuple",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="Count=%d token=AccountKey=InlineSecret",
+        args=("postgresql://u:TupleSecret@h/db", "extra"),
+        exc_info=None,
+    )
+    assert sec_filter.filter(bad_tuple_rec) is True
+    assert "InlineSecret" not in bad_tuple_rec.msg
+    assert "TupleSecret" not in bad_tuple_rec.args[0]
+
+    # 4. Malformed dict args trigger fallback redaction
+    bad_dict_rec = logging.LogRecord(
+        name="bad_dict",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="Count=%(missing)d Password=InlineDictSecret",
+        args=None,
+        exc_info=None,
+    )
+    bad_dict_rec.args = {"url": "postgresql://u:DictFallbackSecret@h/db"}
+    assert sec_filter.filter(bad_dict_rec) is True
+    assert "InlineDictSecret" not in bad_dict_rec.msg
+    assert "DictFallbackSecret" not in bad_dict_rec.args["url"]
+

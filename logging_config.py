@@ -192,17 +192,28 @@ class SensitiveDataFilter(logging.Filter):
     """Redact credentials, storage keys, and SAS signatures from LogRecords."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
+        if record.args:
+            try:
+                formatted = record.getMessage()
+            except Exception:
+                # Fall back to redacting raw msg/args when %-interpolation fails
+                if isinstance(record.msg, str):
+                    record.msg = redact_sensitive_text(record.msg)
+                if isinstance(record.args, tuple):
+                    record.args = tuple(
+                        redact_sensitive_text(arg) if isinstance(arg, str) else arg
+                        for arg in record.args
+                    )
+                elif isinstance(record.args, dict):
+                    record.args = {
+                        k: redact_sensitive_text(v) if isinstance(v, str) else v
+                        for k, v in record.args.items()
+                    }
+            else:
+                record.msg = redact_sensitive_text(formatted)
+                record.args = ()
+        elif isinstance(record.msg, str):
             record.msg = redact_sensitive_text(record.msg)
-        if isinstance(record.args, tuple):
-            record.args = tuple(
-                redact_sensitive_text(arg) if isinstance(arg, str) else arg for arg in record.args
-            )
-        elif isinstance(record.args, dict):
-            record.args = {
-                k: redact_sensitive_text(v) if isinstance(v, str) else v
-                for k, v in record.args.items()
-            }
         for key, val in _extract_extra_fields(record).items():
             if isinstance(val, str):
                 setattr(record, key, redact_sensitive_text(val))
