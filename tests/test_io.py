@@ -1778,5 +1778,107 @@ def test_azure_client_download_series_prefix_rejects_collisions_and_unsafe_names
         mock_cc.get_blob_client.assert_not_called()
 
 
+def test_azure_client_download_blob_closes_fd_when_fdopen_fails(tmp_path: Path) -> None:
+    """Verify _download_blob_to_path closes the raw fd and deletes temp file if os.fdopen fails."""
+    import os
+
+    client, mock_bsc = _make_connected_client()
+    mock_cc = MagicMock()
+    mock_bc = MagicMock()
+    mock_downloader = MagicMock()
+    mock_bsc.get_container_client.return_value = mock_cc
+    mock_cc.get_blob_client.return_value = mock_bc
+    mock_bc.download_blob.return_value = mock_downloader
+
+    existing_file = tmp_path / "existing.nii.gz"
+    existing_file.write_bytes(b"ORIGINAL_CONTENT")
+
+    captured_fds: List[int] = []
+    closed_fds: List[int] = []
+    real_close = os.close
+
+    def _failing_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+        captured_fds.append(fd)
+        raise OSError("Simulated fdopen failure")
+
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    with patch("medical_segmentation.io.azure_client.os.fdopen", side_effect=_failing_fdopen), \
+         patch("medical_segmentation.io.azure_client.os.close", side_effect=_spy_close):
+        with pytest.raises(OSError, match="Simulated fdopen failure"):
+            client.download_blob_to_file("med-container", "existing.nii.gz", existing_file)
+
+    assert len(captured_fds) == 1
+    assert captured_fds[0] in closed_fds
+    assert existing_file.read_bytes() == b"ORIGINAL_CONTENT"
+    assert list(tmp_path.glob("*.part")) == []
+    mock_downloader.readinto.assert_not_called()
+
+
+def test_azure_client_download_series_prefix_rejects_symlink_escape(tmp_path: Path) -> None:
+    """Verify download_series_prefix rejects blobs whose destination symlink escapes dest_dir."""
+    client, mock_bsc = _make_connected_client()
+    mock_cc = MagicMock()
+    mock_bsc.get_container_client.return_value = mock_cc
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    victim_file = outside_dir / "victim.dcm"
+    victim_file.write_bytes(b"UNTOUCHED")
+
+    dest_dir = tmp_path / "series_symlink"
+    dest_dir.mkdir()
+    escaped_link = dest_dir / "slice_001.dcm"
+    escaped_link.symlink_to(victim_file)
+
+    escape_blob = MagicMock()
+    escape_blob.name = "series_01/slice_001.dcm"
+    mock_cc.list_blobs.return_value = [escape_blob]
+
+    with pytest.raises(ValueError, match="escapes target directory"):
+        client.download_series_prefix("med-container", "series_01/", dest_dir)
+
+    mock_cc.get_blob_client.assert_not_called()
+    assert victim_file.read_bytes() == b"UNTOUCHED"
+
+
+def test_azure_client_download_series_prefix_cleans_temp_files_on_failure(tmp_path: Path) -> None:
+    """Verify mid-stream errors during concurrent series download leave no partial slice or temp files."""
+    client, mock_bsc = _make_connected_client(max_concurrency=2)
+    mock_cc = MagicMock()
+    mock_bsc.get_container_client.return_value = mock_cc
+
+    b_ok = MagicMock()
+    b_ok.name = "series_01/slice_001.dcm"
+    b_fail = MagicMock()
+    b_fail.name = "series_01/slice_002.dcm"
+    mock_cc.list_blobs.return_value = [b_ok, b_fail]
+
+    def _get_blob_client(name: str) -> MagicMock:
+        bc = MagicMock()
+        dl = MagicMock()
+        if name.endswith("slice_002.dcm"):
+            def _fail_readinto(f: io.BufferedWriter) -> None:
+                f.write(b"PARTIAL")
+                raise AzureError("Stream aborted")
+            dl.readinto.side_effect = _fail_readinto
+        else:
+            dl.readinto.side_effect = lambda f: f.write(b"COMPLETE_SLICE")
+        bc.download_blob.return_value = dl
+        return bc
+
+    mock_cc.get_blob_client.side_effect = _get_blob_client
+
+    dest_dir = tmp_path / "series_partial_failure"
+    with pytest.raises(AzureError, match="Stream aborted"):
+        client.download_series_prefix("med-container", "series_01/", dest_dir)
+
+    assert not (dest_dir / "slice_002.dcm").exists()
+    assert list(dest_dir.glob("*.part")) == []
+
+
+
 
 
