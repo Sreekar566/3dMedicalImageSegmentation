@@ -1673,4 +1673,110 @@ def test_io_workspace_and_output_dir_validation() -> None:
         VolumetricMaskWriter(default_output_dir="   ")
 
 
+def test_azure_client_download_blob_to_file_atomic_on_error(tmp_path: Path) -> None:
+    """Verify failed downloads preserve existing files, avoid partial files, and skip empty dirs."""
+    client, mock_bsc = _make_connected_client()
+    mock_cc = MagicMock()
+    mock_bc = MagicMock()
+    mock_bsc.get_container_client.return_value = mock_cc
+    mock_cc.get_blob_client.return_value = mock_bc
+
+    # 1. Error in download_blob() leaves existing file intact and creates no temp files
+    existing_file = tmp_path / "existing.nii.gz"
+    existing_file.write_bytes(b"VALID_ORIGINAL_DATA")
+    mock_bc.download_blob.side_effect = AzureError("Connection reset")
+
+    with pytest.raises(AzureError):
+        client.download_blob_to_file("med-container", "existing.nii.gz", existing_file)
+
+    assert existing_file.read_bytes() == b"VALID_ORIGINAL_DATA"
+    assert list(tmp_path.glob("*.part")) == []
+
+    # 2. Error in download_blob() does not create empty nested directories
+    missing_nested = tmp_path / "new_dir" / "sub_dir" / "vol.nii.gz"
+    with pytest.raises(AzureError):
+        client.download_blob_to_file("med-container", "vol.nii.gz", missing_nested)
+
+    assert not missing_nested.exists()
+    assert not (tmp_path / "new_dir").exists()
+
+    # 3. Error mid-stream in readinto() removes temp file and preserves existing destination
+    def _partial_readinto(f: io.BufferedWriter) -> None:
+        f.write(b"PARTIAL_CORRUPT_BYTES")
+        raise AzureError("Stream interrupted")
+
+    mock_downloader = MagicMock()
+    mock_downloader.readinto.side_effect = _partial_readinto
+    mock_bc.download_blob.side_effect = None
+    mock_bc.download_blob.return_value = mock_downloader
+
+    with pytest.raises(AzureError, match="Stream interrupted"):
+        client.download_blob_to_file("med-container", "existing.nii.gz", existing_file)
+
+    assert existing_file.read_bytes() == b"VALID_ORIGINAL_DATA"
+    assert list(tmp_path.glob("*.part")) == []
+
+
+def test_azure_client_download_series_prefix_skips_directory_markers(tmp_path: Path) -> None:
+    """Verify download_series_prefix ignores virtual directory marker blobs ending with '/'."""
+    client, mock_bsc = _make_connected_client()
+    mock_cc = MagicMock()
+    mock_bsc.get_container_client.return_value = mock_cc
+
+    dir_marker = MagicMock()
+    dir_marker.name = "series_01/"
+    subdir_marker = MagicMock()
+    subdir_marker.name = "series_01/sub/"
+    slice_blob = MagicMock()
+    slice_blob.name = "series_01/slice_001.dcm"
+
+    # Only directory markers -> returns empty list without downloading
+    mock_cc.list_blobs.return_value = [dir_marker, subdir_marker]
+    dest_dir = tmp_path / "series_markers"
+    assert client.download_series_prefix("med-container", "series_01/", dest_dir) == []
+    mock_cc.get_blob_client.assert_not_called()
+
+    # Mixed markers and real slice -> downloads only the real slice
+    mock_cc.list_blobs.return_value = [dir_marker, slice_blob, subdir_marker]
+    mock_bc = MagicMock()
+    mock_dl = MagicMock()
+    mock_dl.readinto.side_effect = lambda f: f.write(b"DICOM_BYTES")
+    mock_bc.download_blob.return_value = mock_dl
+    mock_cc.get_blob_client.return_value = mock_bc
+
+    downloaded = client.download_series_prefix("med-container", "series_01/", dest_dir)
+    assert downloaded == [(dest_dir / "slice_001.dcm").resolve()]
+    assert (dest_dir / "slice_001.dcm").read_bytes() == b"DICOM_BYTES"
+    mock_cc.get_blob_client.assert_called_once_with("series_01/slice_001.dcm")
+
+
+def test_azure_client_download_series_prefix_rejects_collisions_and_unsafe_names(tmp_path: Path) -> None:
+    """Verify download_series_prefix rejects duplicate basenames and unsafe blob filenames before downloading."""
+    client, mock_bsc = _make_connected_client()
+    mock_cc = MagicMock()
+    mock_bsc.get_container_client.return_value = mock_cc
+    dest_dir = tmp_path / "series_invalid"
+
+    # 1. Duplicate destination filename across virtual subdirectories
+    b1 = MagicMock()
+    b1.name = "series_01/sub_a/001.dcm"
+    b2 = MagicMock()
+    b2.name = "series_01/sub_b/001.dcm"
+    mock_cc.list_blobs.return_value = [b1, b2]
+
+    with pytest.raises(ValueError, match="Duplicate destination filename '001.dcm'"):
+        client.download_series_prefix("med-container", "series_01/", dest_dir)
+    mock_cc.get_blob_client.assert_not_called()
+
+    # 2. Unsafe leaf filenames ('.', '..', backslash traversal)
+    for bad_name in ("series_01/.", "series_01/..", "series_01/..\\evil.dcm"):
+        bad_blob = MagicMock()
+        bad_blob.name = bad_name
+        mock_cc.list_blobs.return_value = [bad_blob]
+        with pytest.raises(ValueError, match="Unsafe or invalid blob filename"):
+            client.download_series_prefix("med-container", "series_01/", dest_dir)
+        mock_cc.get_blob_client.assert_not_called()
+
+
+
 

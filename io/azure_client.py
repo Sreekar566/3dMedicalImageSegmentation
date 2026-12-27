@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import io
 import logging
+import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from azure.core.exceptions import AzureError, ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient, ContentSettings
 
@@ -94,6 +96,31 @@ class AzureBlobClient:
             logger.error("Azure Storage error while streaming blob '%s': %s", clean_blob_name, exc)
             raise
 
+    def _download_blob_to_path(self, blob_client: Any, dest_path: Path) -> Path:
+        """Stream a blob to dest_path atomically via a temporary file in the target directory."""
+        blob_data = blob_client.download_blob(
+            max_concurrency=self.settings.max_concurrency,
+            timeout=self.settings.timeout_seconds,
+        )
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=dest_path.parent,
+            prefix=".tmp_",
+            suffix=".part",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(tmp_fd, "wb") as f:
+                tmp_fd = -1
+                blob_data.readinto(f)
+            os.replace(tmp_path, dest_path)
+            return dest_path
+        except BaseException:
+            if tmp_fd != -1:
+                os.close(tmp_fd)
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def download_blob_to_file(
         self,
         container_name: str,
@@ -101,7 +128,7 @@ class AzureBlobClient:
         destination_path: Path | str,
     ) -> Path:
         """
-        Download a blob directly to a specified local filesystem path.
+        Download a blob directly to a specified local filesystem path atomically.
 
         Args:
             container_name: Target container.
@@ -119,18 +146,12 @@ class AzureBlobClient:
             raise RuntimeError("Azure Blob Client is not connected to a live storage account.")
 
         dest_path = Path(destination_path).resolve()
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
         logger.info("Downloading 'az://%s/%s' -> '%s'...", valid_container, clean_blob_name, dest_path)
 
         try:
             container_client = self._client.get_container_client(valid_container)
             blob_client = container_client.get_blob_client(clean_blob_name)
-            with open(dest_path, "wb") as f:
-                blob_data = blob_client.download_blob(
-                    max_concurrency=self.settings.max_concurrency,
-                    timeout=self.settings.timeout_seconds,
-                )
-                blob_data.readinto(f)
+            self._download_blob_to_path(blob_client, dest_path)
 
             logger.info("Download complete: '%s' (%.2f MB)", dest_path, dest_path.stat().st_size / (1024 * 1024))
             return dest_path
@@ -178,22 +199,52 @@ class AzureBlobClient:
                 logger.warning("No blobs found under prefix '%s' in container '%s'.", clean_prefix, valid_container)
                 return []
 
-            logger.info("Found %d slice blobs under prefix '%s'. Starting concurrent download.", len(blobs), clean_prefix)
-
-            def _download_single_blob(blob_item: Any) -> Path:
-                filename = Path(blob_item.name).name
-                dest_file = dest_dir / filename
-                blob_client = container_client.get_blob_client(blob_item.name)
-                with open(dest_file, "wb") as f:
-                    blob_data = blob_client.download_blob(
-                        max_concurrency=self.settings.max_concurrency,
-                        timeout=self.settings.timeout_seconds,
+            planned_downloads: List[Tuple[str, Path]] = []
+            seen_destinations: Dict[str, str] = {}
+            for blob_item in blobs:
+                blob_name = getattr(blob_item, "name", "")
+                if not isinstance(blob_name, str) or not blob_name or blob_name.endswith("/"):
+                    logger.debug("Skipping non-file or directory marker blob: %r", blob_name)
+                    continue
+                filename = blob_name.rsplit("/", 1)[-1]
+                if not filename or filename in (".", "..") or "\\" in filename:
+                    raise ValueError(
+                        f"Unsafe or invalid blob filename '{blob_name}' under prefix '{clean_prefix}'."
                     )
-                    blob_data.readinto(f)
-                return dest_file
+                dest_file = (dest_dir / filename).resolve()
+                if dest_file.parent != dest_dir:
+                    raise ValueError(
+                        f"Resolved destination path for blob '{blob_name}' escapes target directory '{dest_dir}'."
+                    )
+                if filename in seen_destinations:
+                    raise ValueError(
+                        f"Duplicate destination filename '{filename}' under prefix '{clean_prefix}': "
+                        f"'{seen_destinations[filename]}' collides with '{blob_name}'."
+                    )
+                seen_destinations[filename] = blob_name
+                planned_downloads.append((blob_name, dest_file))
+
+            if not planned_downloads:
+                logger.warning(
+                    "No downloadable slice blobs found under prefix '%s' in container '%s'.",
+                    clean_prefix,
+                    valid_container,
+                )
+                return []
+
+            logger.info(
+                "Found %d slice blobs under prefix '%s'. Starting concurrent download.",
+                len(planned_downloads),
+                clean_prefix,
+            )
+
+            def _download_single_blob(item: Tuple[str, Path]) -> Path:
+                b_name, target_file = item
+                blob_client = container_client.get_blob_client(b_name)
+                return self._download_blob_to_path(blob_client, target_file)
 
             with ThreadPoolExecutor(max_workers=self.settings.max_concurrency) as executor:
-                downloaded_files = list(executor.map(_download_single_blob, blobs))
+                downloaded_files = list(executor.map(_download_single_blob, planned_downloads))
 
             logger.info("Successfully downloaded %d DICOM slices to '%s'.", len(downloaded_files), dest_dir)
             return downloaded_files
