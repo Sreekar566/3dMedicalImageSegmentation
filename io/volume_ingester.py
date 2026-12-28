@@ -23,6 +23,53 @@ __all__ = [
 ]
 
 
+def _resolve_staging_path(
+    base_dir: Path,
+    remote_path: str,
+    *,
+    allow_trailing_slash: bool,
+    label: str,
+) -> Path:
+    """
+    Validate a remote Azure blob path or series prefix and resolve a safe local
+    staging path strictly contained within base_dir.
+
+    Raises:
+        ValueError: If remote_path contains unsafe characters, traversal segments,
+            a trailing slash (when disallowed), an invalid leaf name, or resolves
+            outside base_dir (including via symlink escape).
+    """
+    if "\\" in remote_path:
+        raise ValueError(f"Unsafe or invalid {label} '{remote_path}': backslashes are not allowed.")
+    if "\x00" in remote_path:
+        raise ValueError(f"Unsafe or invalid {label} '{remote_path}': null bytes are not allowed.")
+    if not allow_trailing_slash and remote_path.endswith("/"):
+        raise ValueError(
+            f"Invalid {label} '{remote_path}': must reference a blob file, not a directory prefix."
+        )
+
+    normalized = remote_path.rstrip("/") if allow_trailing_slash else remote_path
+    if not normalized:
+        raise ValueError(f"Unsafe or invalid {label} '{remote_path}'.")
+
+    if any(part == ".." for part in normalized.split("/")):
+        raise ValueError(
+            f"Unsafe or invalid {label} '{remote_path}': parent directory traversal segments are not allowed."
+        )
+
+    leaf = normalized.rsplit("/", 1)[-1]
+    if not leaf or leaf == ".":
+        raise ValueError(f"Unsafe or invalid {label} '{remote_path}'.")
+
+    resolved_base = base_dir.resolve()
+    candidate = (resolved_base / leaf).resolve()
+    if candidate.parent != resolved_base:
+        raise ValueError(
+            f"Resolved local path for {label} '{remote_path}' escapes staging directory '{resolved_base}'."
+        )
+    return candidate
+
+
 def validate_input_sources(
     blob_path: Optional[str] = None,
     series_prefix: Optional[str] = None,
@@ -88,7 +135,11 @@ class VolumeIngester:
         else:
             self.workspace = Path("/tmp/medical_segmentation_workspace").resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
-        self.default_container = default_container
+        self.default_container = (
+            validate_azure_container_name(default_container)
+            if default_container is not None
+            else None
+        )
 
     @property
     def raw_volumes_dir(self) -> Path:
@@ -145,12 +196,17 @@ class VolumeIngester:
             raise RuntimeError("AzureBlobClient is required for cloud volume ingestion.")
 
         if clean_prefix is not None:
+            series_dir = _resolve_staging_path(
+                self.raw_series_dir,
+                clean_prefix,
+                allow_trailing_slash=True,
+                label="series_prefix",
+            )
             logger.info(
                 "Downloading DICOM series prefix '%s' from container '%s'...",
                 clean_prefix,
                 container,
             )
-            series_dir = self.raw_series_dir / Path(clean_prefix).name
             self.azure_client.download_series_prefix(
                 container_name=container,
                 prefix=clean_prefix,
@@ -159,12 +215,17 @@ class VolumeIngester:
             return series_dir, True
 
         assert clean_blob is not None
+        local_file = _resolve_staging_path(
+            self.raw_volumes_dir,
+            clean_blob,
+            allow_trailing_slash=False,
+            label="blob_path",
+        )
         logger.info(
             "Downloading volume blob '%s' from container '%s'...",
             clean_blob,
             container,
         )
-        local_file = self.raw_volumes_dir / Path(clean_blob).name
         self.azure_client.download_blob_to_file(
             container_name=container,
             blob_name=clean_blob,

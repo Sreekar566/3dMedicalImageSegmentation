@@ -1879,6 +1879,96 @@ def test_azure_client_download_series_prefix_cleans_temp_files_on_failure(tmp_pa
     assert list(dest_dir.glob("*.part")) == []
 
 
+def test_volume_ingester_rejects_unsafe_remote_paths_and_invalid_default_container(tmp_path: Path) -> None:
+    """Verify VolumeIngester validates default_container at init and blocks unsafe blob/prefix paths."""
+    # 1. Invalid default_container rejected eagerly during initialization
+    with pytest.raises(ValueError, match="Invalid Azure Blob container name"):
+        VolumeIngester(workspace=tmp_path / "ws_bad", default_container="INVALID_CONTAINER")
+    with pytest.raises(TypeError, match="Container name must be a string"):
+        VolumeIngester(workspace=tmp_path / "ws_type", default_container=123)  # type: ignore[arg-type]
+
+    mock_azure = MagicMock(spec=AzureBlobClient)
+    workspace = tmp_path / "workspace"
+    ingester = VolumeIngester(
+        azure_client=mock_azure,
+        workspace=workspace,
+        default_container="valid-container",
+    )
+
+    # 2. Unsafe blob_path values rejected before download
+    unsafe_blobs = [
+        "..",
+        "inputs/..",
+        "inputs/../vol.nii.gz",
+        ".",
+        "inputs/.",
+        "/",
+        "inputs/",
+        "inputs\\vol.nii.gz",
+        "inputs/vol\x00.nii.gz",
+    ]
+    for bad_blob in unsafe_blobs:
+        with pytest.raises(ValueError):
+            ingester.ingest(blob_path=bad_blob)
+    mock_azure.download_blob_to_file.assert_not_called()
+
+    # 3. Unsafe series_prefix values rejected before download
+    unsafe_prefixes = [
+        "..",
+        "dicom/..",
+        "dicom/../series/",
+        ".",
+        "dicom/./",
+        "/",
+        "///",
+        "dicom\\series",
+        "dicom/s\x001",
+    ]
+    for bad_prefix in unsafe_prefixes:
+        with pytest.raises(ValueError):
+            ingester.ingest(series_prefix=bad_prefix)
+    mock_azure.download_series_prefix.assert_not_called()
+
+    # 4. Valid series_prefix with trailing slash resolves cleanly inside raw_series_dir
+    dest_series = (workspace / "raw_series" / "series_01").resolve()
+    res_dir, is_dir = ingester.ingest(series_prefix="dicom/series_01/")
+    assert is_dir is True
+    assert res_dir == dest_series
+    mock_azure.download_series_prefix.assert_called_once_with(
+        container_name="valid-container",
+        prefix="dicom/series_01/",
+        destination_dir=dest_series,
+    )
+
+
+def test_volume_ingester_rejects_symlink_escape(tmp_path: Path) -> None:
+    """Verify VolumeIngester rejects staged blob or series targets that symlink outside staging dirs."""
+    mock_azure = MagicMock(spec=AzureBlobClient)
+    workspace = tmp_path / "workspace"
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "victim.nii.gz"
+    outside_file.write_bytes(b"UNTOUCHED")
+    outside_series = outside_dir / "victim_series"
+    outside_series.mkdir()
+
+    ingester = VolumeIngester(azure_client=mock_azure, workspace=workspace)
+    ingester.raw_volumes_dir.mkdir(parents=True, exist_ok=True)
+    ingester.raw_series_dir.mkdir(parents=True, exist_ok=True)
+
+    (ingester.raw_volumes_dir / "escaped.nii.gz").symlink_to(outside_file)
+    (ingester.raw_series_dir / "escaped_series").symlink_to(outside_series)
+
+    with pytest.raises(ValueError, match="escapes staging directory"):
+        ingester.ingest(blob_path="inputs/escaped.nii.gz")
+    with pytest.raises(ValueError, match="escapes staging directory"):
+        ingester.ingest(series_prefix="dicom/escaped_series/")
+
+    mock_azure.download_blob_to_file.assert_not_called()
+    mock_azure.download_series_prefix.assert_not_called()
+
+
+
 
 
 
