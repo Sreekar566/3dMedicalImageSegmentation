@@ -1997,3 +1997,127 @@ def test_azure_client_plan_series_downloads_and_path_validation(tmp_path: Path) 
     with pytest.raises(ValueError, match="source_path cannot be empty"):
         client.upload_file_to_blob("valid-container", "blob.txt", "   ")
 
+
+def test_mask_writer_filename_containment_and_path_type_validation(tmp_path: Path) -> None:
+    """Verify VolumetricMaskWriter blocks path traversal, symlink escapes, null bytes, and invalid path types."""
+    out_dir = tmp_path / "masks"
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    writer = VolumetricMaskWriter(default_output_dir=out_dir)
+
+    ref_img = sitk.GetImageFromArray(np.zeros((2, 4, 4), dtype=np.float32))
+    mask_arr = np.zeros((2, 4, 4), dtype=np.uint8)
+
+    with pytest.raises(TypeError, match="default_output_dir must be a string or Path"):
+        VolumetricMaskWriter(default_output_dir=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="default_output_dir cannot contain null bytes"):
+        VolumetricMaskWriter(default_output_dir=str(out_dir / "bad\x00dir"))
+
+    with pytest.raises(TypeError, match="output_path must be a string or Path"):
+        writer.write_mask(mask_arr, reference=ref_img, output_path=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="output_path cannot contain null bytes"):
+        writer.write_mask(mask_arr, reference=ref_img, output_path=str(out_dir / "bad\x00.nii.gz"))
+
+    with pytest.raises(TypeError, match="filename must be a string"):
+        writer.write_mask(mask_arr, reference=ref_img, filename=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="filename cannot contain null bytes"):
+        writer.write_mask(mask_arr, reference=ref_img, filename="bad\x00.nii.gz")
+
+    for bad_name in (
+        "../escape.nii.gz",
+        "sub/mask.nii.gz",
+        "sub\\mask.nii.gz",
+        str(outside_dir / "abs.nii.gz"),
+        ".",
+        "..",
+    ):
+        with pytest.raises(ValueError, match="Unsafe or invalid mask filename"):
+            writer.write_mask(mask_arr, reference=ref_img, filename=bad_name)
+
+    # Symlink escape inside default_output_dir
+    escaped_link = out_dir / "link_escape.nii.gz"
+    escaped_link.symlink_to(outside_dir / "real.nii.gz")
+    with pytest.raises(ValueError, match="escapes output directory"):
+        writer.write_mask(mask_arr, reference=ref_img, filename="link_escape.nii.gz")
+
+    # When default_output_dir is None, null bytes in filename are still rejected
+    writer_no_dir = VolumetricMaskWriter(default_output_dir=None)
+    with pytest.raises(ValueError, match="filename cannot contain null bytes"):
+        writer_no_dir.write_mask(mask_arr, reference=ref_img, filename="bad\x00.nii.gz")
+
+
+def test_save_mask_as_nifti_dtype_label_and_reference_geometry_validation(tmp_path: Path) -> None:
+    """Verify save_mask_as_nifti validates mask dtypes, label bounds, and metadata geometry."""
+    from medical_segmentation.io.mask_writer import _select_mask_dtype
+
+    ref_img = sitk.GetImageFromArray(np.zeros((2, 4, 4), dtype=np.float32))
+    out_file = tmp_path / "validated.nii.gz"
+
+    # Boolean masks are valid and stored as uint8
+    bool_mask = np.zeros((2, 4, 4), dtype=bool)
+    bool_mask[0, 1, 2] = True
+    saved_bool = save_mask_as_nifti(bool_mask, reference=ref_img, output_path=out_file)
+    loaded_bool = sitk.GetArrayFromImage(sitk.ReadImage(str(saved_bool)))
+    assert loaded_bool.dtype == np.uint8
+    assert loaded_bool[0, 1, 2] == 1
+
+    # Empty integer mask defaults cleanly to uint8
+    assert _select_mask_dtype(np.zeros((0, 0, 0), dtype=np.int32)) is np.uint8
+
+    # Reject floating-point masks
+    with pytest.raises(TypeError, match="integer or boolean dtype"):
+        save_mask_as_nifti(
+            np.zeros((2, 4, 4), dtype=np.float32),
+            reference=ref_img,
+            output_path=out_file,
+        )
+
+    # Reject negative labels
+    neg_mask = np.zeros((2, 4, 4), dtype=np.int16)
+    neg_mask[0, 0, 0] = -1
+    with pytest.raises(ValueError, match="non-negative"):
+        save_mask_as_nifti(neg_mask, reference=ref_img, output_path=out_file)
+
+    # Reject labels exceeding uint16 max
+    overflow_mask = np.zeros((2, 4, 4), dtype=np.int32)
+    overflow_mask[0, 0, 0] = 70000
+    with pytest.raises(ValueError, match="exceeds maximum supported uint16"):
+        save_mask_as_nifti(overflow_mask, reference=ref_img, output_path=out_file)
+
+    # Reject malformed output_path types and null bytes
+    valid_mask = np.zeros((2, 4, 4), dtype=np.uint8)
+    with pytest.raises(TypeError, match="output_path must be a string or Path"):
+        save_mask_as_nifti(valid_mask, reference=ref_img, output_path=99)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="output_path cannot contain null bytes"):
+        save_mask_as_nifti(valid_mask, reference=ref_img, output_path=str(tmp_path / "a\x00b.nii.gz"))
+
+    # Reject malformed VolumetricMetadata geometry
+    bad_dims_meta = VolumetricMetadata(dimensions=(4, 4), spacing=(1.0, 1.0, 1.0), origin=(0.0, 0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reference dimensions must contain exactly 3 values"):
+        save_mask_as_nifti(valid_mask, reference=bad_dims_meta, output_path=out_file)
+
+    bool_dims_meta = VolumetricMetadata(dimensions=(4, 4, True), spacing=(1.0, 1.0, 1.0), origin=(0.0, 0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reference dimensions must contain integer values"):
+        save_mask_as_nifti(valid_mask, reference=bool_dims_meta, output_path=out_file)
+
+    bad_spacing_len = VolumetricMetadata(dimensions=(4, 4, 2), spacing=(1.0, 1.0), origin=(0.0, 0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reference spacing must contain exactly 3 values"):
+        save_mask_as_nifti(valid_mask, reference=bad_spacing_len, output_path=out_file)
+
+    bool_spacing = VolumetricMetadata(dimensions=(4, 4, 2), spacing=(1.0, True, 1.0), origin=(0.0, 0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reference spacing must contain numeric values"):
+        save_mask_as_nifti(valid_mask, reference=bool_spacing, output_path=out_file)
+
+    nan_spacing = VolumetricMetadata(dimensions=(4, 4, 2), spacing=(1.0, float("nan"), 1.0), origin=(0.0, 0.0, 0.0))
+    with pytest.raises(ValueError, match="reference spacing values must be finite"):
+        save_mask_as_nifti(valid_mask, reference=nan_spacing, output_path=out_file)
+
+    zero_spacing = VolumetricMetadata(dimensions=(4, 4, 2), spacing=(1.0, 0.0, 1.0), origin=(0.0, 0.0, 0.0))
+    with pytest.raises(ValueError, match="reference spacing values must be strictly positive"):
+        save_mask_as_nifti(valid_mask, reference=zero_spacing, output_path=out_file)
+
+    inf_origin = VolumetricMetadata(dimensions=(4, 4, 2), spacing=(1.0, 1.0, 1.0), origin=(0.0, float("inf"), 0.0))
+    with pytest.raises(ValueError, match="reference origin values must be finite"):
+        save_mask_as_nifti(valid_mask, reference=inf_origin, output_path=out_file)
+
+
