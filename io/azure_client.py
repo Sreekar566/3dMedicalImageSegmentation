@@ -11,13 +11,72 @@ import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from azure.core.exceptions import AzureError, ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient, ContentSettings
 
 from medical_segmentation.config import AzureStorageSettings, validate_azure_container_name
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_non_empty_str(value: Any, name: str) -> str:
+    """Validate that value is a non-empty string and return its stripped form."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string.")
+    return value.strip()
+
+
+def _validate_non_empty_path(value: Any, name: str) -> Path:
+    """Validate that a Path or string path is non-empty and return its resolved Path."""
+    if not value or not str(value).strip():
+        raise ValueError(f"{name} cannot be empty.")
+    return Path(str(value).strip()).resolve()
+
+
+def _plan_series_downloads(
+    blobs: Iterable[Any],
+    dest_dir: Path,
+    prefix: str,
+) -> List[Tuple[str, Path]]:
+    """
+    Validate listed Azure blobs under a series prefix and map them to safe,
+    collision-free local destination paths strictly inside dest_dir.
+
+    Skips virtual directory markers (empty or trailing-'/' names).
+    Raises ValueError on unsafe filenames, symlink escapes, or duplicate basenames.
+    """
+    planned_downloads: List[Tuple[str, Path]] = []
+    seen_destinations: Dict[str, str] = {}
+
+    for blob_item in blobs:
+        blob_name = getattr(blob_item, "name", "")
+        if not isinstance(blob_name, str) or not blob_name or blob_name.endswith("/"):
+            logger.debug("Skipping non-file or directory marker blob: %r", blob_name)
+            continue
+
+        filename = blob_name.rsplit("/", 1)[-1]
+        if not filename or filename in (".", "..") or "\\" in filename:
+            raise ValueError(
+                f"Unsafe or invalid blob filename '{blob_name}' under prefix '{prefix}'."
+            )
+
+        dest_file = (dest_dir / filename).resolve()
+        if dest_file.parent != dest_dir:
+            raise ValueError(
+                f"Resolved destination path for blob '{blob_name}' escapes target directory '{dest_dir}'."
+            )
+
+        if filename in seen_destinations:
+            raise ValueError(
+                f"Duplicate destination filename '{filename}' under prefix '{prefix}': "
+                f"'{seen_destinations[filename]}' collides with '{blob_name}'."
+            )
+
+        seen_destinations[filename] = blob_name
+        planned_downloads.append((blob_name, dest_file))
+
+    return planned_downloads
 
 
 class AzureBlobClient:
@@ -55,6 +114,12 @@ class AzureBlobClient:
         """Check whether a live Azure client is active."""
         return self._client is not None
 
+    def _require_connected_container(self, valid_container: str) -> Any:
+        """Ensure the client is connected and return the container client for valid_container."""
+        if not self.is_connected or self._client is None:
+            raise RuntimeError("Azure Blob Client is not connected to a live storage account.")
+        return self._client.get_container_client(valid_container)
+
     def download_blob_to_stream(self, container_name: str, blob_name: str) -> io.BytesIO:
         """
         Download a single blob directly into an in-memory BytesIO stream without writing to disk.
@@ -67,17 +132,12 @@ class AzureBlobClient:
             io.BytesIO containing the raw binary volume payload.
         """
         valid_container = validate_azure_container_name(container_name)
-        if not isinstance(blob_name, str) or not blob_name.strip():
-            raise ValueError("blob_name must be a non-empty string.")
-        clean_blob_name = blob_name.strip()
-
-        if not self.is_connected:
-            raise RuntimeError("Azure Blob Client is not connected to a live storage account.")
+        clean_blob_name = _validate_non_empty_str(blob_name, "blob_name")
+        container_client = self._require_connected_container(valid_container)
 
         logger.info("Streaming blob 'az://%s/%s' into memory...", valid_container, clean_blob_name)
         stream = io.BytesIO()
         try:
-            container_client = self._client.get_container_client(valid_container)
             blob_client = container_client.get_blob_client(clean_blob_name)
             download_stream = blob_client.download_blob(
                 max_concurrency=self.settings.max_concurrency,
@@ -136,20 +196,13 @@ class AzureBlobClient:
             destination_path: Local destination path (Path or str).
         """
         valid_container = validate_azure_container_name(container_name)
-        if not isinstance(blob_name, str) or not blob_name.strip():
-            raise ValueError("blob_name must be a non-empty string.")
-        clean_blob_name = blob_name.strip()
-        if not destination_path or not str(destination_path).strip():
-            raise ValueError("destination_path cannot be empty.")
+        clean_blob_name = _validate_non_empty_str(blob_name, "blob_name")
+        dest_path = _validate_non_empty_path(destination_path, "destination_path")
+        container_client = self._require_connected_container(valid_container)
 
-        if not self.is_connected:
-            raise RuntimeError("Azure Blob Client is not connected to a live storage account.")
-
-        dest_path = Path(destination_path).resolve()
         logger.info("Downloading 'az://%s/%s' -> '%s'...", valid_container, clean_blob_name, dest_path)
 
         try:
-            container_client = self._client.get_container_client(valid_container)
             blob_client = container_client.get_blob_client(clean_blob_name)
             self._download_blob_to_path(blob_client, dest_path)
 
@@ -177,53 +230,21 @@ class AzureBlobClient:
             List of Path objects for downloaded DICOM slice files.
         """
         valid_container = validate_azure_container_name(container_name)
-        if not isinstance(prefix, str) or not prefix.strip():
-            raise ValueError("prefix must be a non-empty string.")
-        clean_prefix = prefix.strip()
-        if not destination_dir or not str(destination_dir).strip():
-            raise ValueError("destination_dir cannot be empty.")
+        clean_prefix = _validate_non_empty_str(prefix, "prefix")
+        dest_dir = _validate_non_empty_path(destination_dir, "destination_dir")
+        container_client = self._require_connected_container(valid_container)
 
-        if not self.is_connected:
-            raise RuntimeError("Azure Blob Client is not connected to a live storage account.")
-
-        dest_dir = Path(destination_dir).resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
         logger.info("Downloading DICOM series from prefix 'az://%s/%s' into '%s'...", valid_container, clean_prefix, dest_dir)
 
-        downloaded_files: List[Path] = []
         try:
-            container_client = self._client.get_container_client(valid_container)
             blobs = list(container_client.list_blobs(name_starts_with=clean_prefix))
 
             if not blobs:
                 logger.warning("No blobs found under prefix '%s' in container '%s'.", clean_prefix, valid_container)
                 return []
 
-            planned_downloads: List[Tuple[str, Path]] = []
-            seen_destinations: Dict[str, str] = {}
-            for blob_item in blobs:
-                blob_name = getattr(blob_item, "name", "")
-                if not isinstance(blob_name, str) or not blob_name or blob_name.endswith("/"):
-                    logger.debug("Skipping non-file or directory marker blob: %r", blob_name)
-                    continue
-                filename = blob_name.rsplit("/", 1)[-1]
-                if not filename or filename in (".", "..") or "\\" in filename:
-                    raise ValueError(
-                        f"Unsafe or invalid blob filename '{blob_name}' under prefix '{clean_prefix}'."
-                    )
-                dest_file = (dest_dir / filename).resolve()
-                if dest_file.parent != dest_dir:
-                    raise ValueError(
-                        f"Resolved destination path for blob '{blob_name}' escapes target directory '{dest_dir}'."
-                    )
-                if filename in seen_destinations:
-                    raise ValueError(
-                        f"Duplicate destination filename '{filename}' under prefix '{clean_prefix}': "
-                        f"'{seen_destinations[filename]}' collides with '{blob_name}'."
-                    )
-                seen_destinations[filename] = blob_name
-                planned_downloads.append((blob_name, dest_file))
-
+            planned_downloads = _plan_series_downloads(blobs, dest_dir, clean_prefix)
             if not planned_downloads:
                 logger.warning(
                     "No downloadable slice blobs found under prefix '%s' in container '%s'.",
@@ -274,22 +295,15 @@ class AzureBlobClient:
             The complete Azure Blob URI string.
         """
         valid_container = validate_azure_container_name(container_name)
-        if not isinstance(blob_name, str) or not blob_name.strip():
-            raise ValueError("blob_name must be a non-empty string.")
-        clean_blob_name = blob_name.strip()
-        if not source_path or not str(source_path).strip():
-            raise ValueError("source_path cannot be empty.")
+        clean_blob_name = _validate_non_empty_str(blob_name, "blob_name")
+        src_path = _validate_non_empty_path(source_path, "source_path")
+        container_client = self._require_connected_container(valid_container)
 
-        if not self.is_connected:
-            raise RuntimeError("Azure Blob Client is not connected to a live storage account.")
-
-        src_path = Path(source_path).resolve()
         if not src_path.is_file():
             raise FileNotFoundError(f"Source file not found for upload: {src_path}")
 
         logger.info("Uploading '%s' -> 'az://%s/%s'...", src_path, valid_container, clean_blob_name)
         try:
-            container_client = self._client.get_container_client(valid_container)
             if not container_client.exists():
                 logger.info("Container '%s' does not exist. Creating container...", valid_container)
                 container_client.create_container()
@@ -320,7 +334,7 @@ class AzureBlobClient:
         if not self.is_connected:
             return []
         try:
-            container_client = self._client.get_container_client(valid_container)
+            container_client = self._require_connected_container(valid_container)
             return [b.name for b in container_client.list_blobs(name_starts_with=prefix)]
         except AzureError as exc:
             logger.error("Failed listing blobs in container '%s': %s", valid_container, exc)

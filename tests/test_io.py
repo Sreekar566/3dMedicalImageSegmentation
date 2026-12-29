@@ -1968,7 +1968,32 @@ def test_volume_ingester_rejects_symlink_escape(tmp_path: Path) -> None:
     mock_azure.download_series_prefix.assert_not_called()
 
 
+def test_azure_client_plan_series_downloads_and_path_validation(tmp_path: Path) -> None:
+    """Verify _plan_series_downloads filters markers/non-strings and AzureBlobClient rejects whitespace-only paths."""
+    from medical_segmentation.io.azure_client import _plan_series_downloads
 
+    dest_dir = tmp_path.resolve()
+    non_str_blob = MagicMock()
+    non_str_blob.name = 123
+    empty_blob = MagicMock()
+    empty_blob.name = ""
+    marker_blob = MagicMock()
+    marker_blob.name = "series_01/sub/"
+    valid_blob = MagicMock()
+    valid_blob.name = "series_01/slice_001.dcm"
 
+    planned = _plan_series_downloads(
+        [non_str_blob, empty_blob, marker_blob, valid_blob],
+        dest_dir=dest_dir,
+        prefix="series_01/",
+    )
+    assert planned == [("series_01/slice_001.dcm", dest_dir / "slice_001.dcm")]
 
+    client, _ = _make_connected_client()
+    with pytest.raises(ValueError, match="destination_path cannot be empty"):
+        client.download_blob_to_file("valid-container", "vol.nii.gz", "   ")
+    with pytest.raises(ValueError, match="destination_dir cannot be empty"):
+        client.download_series_prefix("valid-container", "series/", Path("   "))
+    with pytest.raises(ValueError, match="source_path cannot be empty"):
+        client.upload_file_to_blob("valid-container", "blob.txt", "   ")
 
