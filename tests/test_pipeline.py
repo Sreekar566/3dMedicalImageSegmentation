@@ -3228,4 +3228,53 @@ def test_pipeline_strict_bool_and_override_validation(tmp_path: Path) -> None:
         )
 
 
+def test_extract_state_dict_target_subset_with_non_tensor_values() -> None:
+    """Verify extract_state_dict filters non-tensor entries even when keys are a subset of target_keys."""
+    target_keys = ["layer1.weight", "layer1.bias"]
+    weight_tensor = torch.randn(2, 2)
+    payload = {
+        "layer1.weight": weight_tensor,
+        "layer1.bias": "not_a_tensor_placeholder",
+    }
+
+    cleaned = extract_state_dict(payload, target_keys=target_keys)
+    assert list(cleaned.keys()) == ["layer1.weight"]
+    assert torch.equal(cleaned["layer1.weight"], weight_tensor)
+
+
+def test_prepare_tensor_from_sitk_invalid_spacing_and_plain_tensor_output() -> None:
+    """Verify prepare_tensor_from_sitk falls back to unit spacing for invalid metadata and handles plain tensors."""
+    img = sitk.Image(4, 4, 4, sitk.sitkFloat32)
+    arr_vals = np.linspace(-500.0, 500.0, 4 * 4 * 4, dtype=np.float32).reshape(4, 4, 4)
+    img = sitk.GetImageFromArray(arr_vals)
+
+    captured_affine = {}
+
+    def _capture_transform(data_dict):
+        meta_img = data_dict["image"]
+        captured_affine["diag"] = np.diag(meta_img.affine.cpu().numpy()).copy()
+        # Return a plain torch.Tensor without an as_tensor attribute
+        return {"image": torch.zeros((1, 4, 4, 4), dtype=torch.float32)}
+
+    with (
+        patch.object(sitk.Image, "GetSpacing", return_value=(0.0, -1.0, float("nan"))),
+        patch(
+            "medical_segmentation.pipeline.transforms.build_volumetric_transforms",
+            return_value=_capture_transform,
+        ),
+    ):
+        tensor = prepare_tensor_from_sitk(image=img, modality="CT", device="cpu")
+
+    assert np.allclose(captured_affine["diag"], [1.0, 1.0, 1.0, 1.0])
+    assert type(tensor) is torch.Tensor
+    assert tuple(tensor.shape) == (1, 1, 4, 4, 4)
+
+
+def test_database_settings_sslmode_rejects_non_string() -> None:
+    """Verify DatabaseSettings.normalize_sslmode passes non-string values through to Pydantic validation."""
+    with pytest.raises(ValidationError):
+        DatabaseSettings(sslmode=123)  # type: ignore[arg-type]
+
+
+
 

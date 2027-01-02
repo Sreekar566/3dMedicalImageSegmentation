@@ -530,3 +530,31 @@ def test_check_workspace_rejects_empty_and_non_path_inputs() -> None:
     assert res_type["status"] == "error"
     assert "string or Path" in res_type["error"]
 
+
+def test_check_azure_verify_containers_skips_empty_container_name() -> None:
+    """Verify check_azure skips blank container names during container existence checks."""
+    settings = AzureStorageSettings(
+        connection_string="DefaultEndpointsProtocol=https;AccountName=test;AccountKey=key==;EndpointSuffix=core.windows.net",
+        input_container="valid-input",
+        output_container="valid-output",
+    )
+    settings.output_container = ""
+    mock_container = MagicMock()
+    mock_container.exists.return_value = True
+
+    mock_client = MagicMock()
+    mock_client.get_account_information.return_value = {"account_kind": "StorageV2", "sku_name": "Standard_LRS"}
+    mock_client.get_container_client.return_value = mock_container
+
+    with patch("medical_segmentation.io.azure_client.AzureBlobClient") as mock_cls:
+        mock_instance = MagicMock()
+        mock_instance.is_connected = True
+        mock_instance._client = mock_client
+        mock_cls.return_value = mock_instance
+
+        result = check_azure(settings=settings, verify_containers=True)
+
+    assert result["status"] == "ok"
+    assert result["containers"] == {"valid-input": True}
+    mock_client.get_container_client.assert_called_once_with("valid-input")
+

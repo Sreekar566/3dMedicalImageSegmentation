@@ -850,3 +850,35 @@ def test_sensitive_data_filter_idempotent_and_malformed_args_fallback() -> None:
     assert "InlineDictSecret" not in bad_dict_rec.msg
     assert "DictFallbackSecret" not in bad_dict_rec.args["url"]
 
+    # 5. Non-string msg with no args leaves msg intact and still redacts string extras
+    non_str_rec = logging.LogRecord(
+        name="non_str",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg=RuntimeError("unformatted error"),
+        args=(),
+        exc_info=None,
+    )
+    non_str_rec.token = "AccountKey=ExtraSecretValue"
+    assert sec_filter.filter(non_str_rec) is True
+    assert isinstance(non_str_rec.msg, RuntimeError)
+    assert non_str_rec.token == "AccountKey=***"
+
+    # 6. Non-string msg with malformed non-tuple/non-dict args falls back safely
+    weird_rec = logging.LogRecord(
+        name="weird",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg=12345,
+        args=None,
+        exc_info=None,
+    )
+    weird_rec.args = 999  # bypass LogRecord.__init__ tuple wrapping
+    weird_rec.endpoint = "https://acct.blob.core.windows.net/c/b?sig=WeirdSigSecret"
+    assert sec_filter.filter(weird_rec) is True
+    assert weird_rec.msg == 12345
+    assert weird_rec.args == 999
+    assert weird_rec.endpoint == "https://acct.blob.core.windows.net/c/b?sig=***"
+

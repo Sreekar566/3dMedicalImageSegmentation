@@ -931,10 +931,16 @@ def test_db_strict_numeric_bool_and_string_validation(
 
     with pytest.raises(TypeError, match="study_id must be an integer"):
         build_segmentation_run(study_id=True, metrics=sample_metrics, model_name="M", roi_size="R", overlap=0.5, device="cpu")
+    with pytest.raises(TypeError, match="model_name must be a string"):
+        build_segmentation_run(study_id=1, metrics=sample_metrics, model_name=123, roi_size="R", overlap=0.5, device="cpu")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="model_name cannot be empty"):
         build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="   ", roi_size="R", overlap=0.5, device="cpu")
+    with pytest.raises(TypeError, match="roi_size must be a string"):
+        build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="M", roi_size=None, overlap=0.5, device="cpu")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="roi_size cannot be empty"):
         build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="M", roi_size="", overlap=0.5, device="cpu")
+    with pytest.raises(TypeError, match="device must be a string"):
+        build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="M", roi_size="R", overlap=0.5, device=["cpu"])  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="device cannot be empty"):
         build_segmentation_run(study_id=1, metrics=sample_metrics, model_name="M", roi_size="R", overlap=0.5, device=" ")
     with pytest.raises(TypeError, match="overlap must be a number"):
